@@ -75,9 +75,47 @@ jobs:
         # When any ignored advisory closes upstream, REMOVE its
         # --ignore flag here + the entry in audit.toml. Failure is the
         # tripwire.
+        #
+        # Dated acceptances, EXPIRE 2027-01-31 (2026-11-28; see audit.toml).
+        # The step below fails the job once that date passes: re-decide,
+        # do not renew by reflex.
+        #   - RUSTSEC-2026-0387 crypto-bigint: tracked in CitrateNetwork/citrate-security#204
+        #   - hickory-proto / hickory-resolver 0.25 (15): lockfile-only, same
+        #     path and rationale as REM-15a; clears with the libp2p 0.57 bump
+        #   - zip 1.1.4 (6): only under the optional candle-gpu feature (off by
+        #     default); clears with a candle bump
+        #   - RUSTSEC-2026-0534 libp2p-gossipsub: fixed in 0.50.1, which needs
+        #     the libp2p 0.57 umbrella bump
         run: |
+          if [ "$(date -u +%Y-%m-%d)" \> "2027-01-31" ]; then
+            echo "::error::dated cargo-audit acceptances expired on 2027-01-31; re-decide them in audit.toml and here"
+            exit 1
+          fi
           cargo audit \
             --color always \
             --ignore RUSTSEC-2026-0118 \
             --ignore RUSTSEC-2026-0119 \
-            --ignore RUSTSEC-2026-0185
+            --ignore RUSTSEC-2026-0185 \
+            --ignore RUSTSEC-2026-0387 \
+            --ignore RUSTSEC-2026-0534 \
+            --ignore RUSTSEC-2026-0487 \
+            --ignore RUSTSEC-2026-0489 \
+            --ignore RUSTSEC-2026-0490 \
+            --ignore RUSTSEC-2026-0491 \
+            --ignore RUSTSEC-2026-0504 \
+            --ignore RUSTSEC-2026-0505 \
+            --ignore RUSTSEC-2026-0511 \
+            --ignore RUSTSEC-2026-0512 \
+            --ignore RUSTSEC-2026-0514 \
+            --ignore RUSTSEC-2026-0530 \
+            --ignore RUSTSEC-2026-0531 \
+            --ignore RUSTSEC-2026-0532 \
+            --ignore RUSTSEC-2026-0549 \
+            --ignore RUSTSEC-2026-0550 \
+            --ignore RUSTSEC-2026-0551 \
+            --ignore RUSTSEC-2026-0367 \
+            --ignore RUSTSEC-2026-0368 \
+            --ignore RUSTSEC-2026-0369 \
+            --ignore RUSTSEC-2026-0429 \
+            --ignore RUSTSEC-2026-0545 \
+            --ignore RUSTSEC-2026-0548

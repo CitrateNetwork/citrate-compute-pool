@@ -14,12 +14,13 @@
 //! |---|---|
 //! | `CITRATE_LORA_BASE_MODEL` | base model GGUF (SHA-256 verified) |
 //! | `CITRATE_LORA_START_ADAPTER` | adapter to start from (SHA-256 verified) |
-//! | `CITRATE_LORA_DATASET` | verified trajectory export, JSONL |
+//! | `CITRATE_LORA_DATASET` | the dataset, JSONL: a verified trajectory export, or in managed mode the rows of one core dataset version |
+//! | `CITRATE_LORA_DATASET_FORMAT` | `citrate-agent-trajectory` or `citrate.dataset.manifest.v1` (rows are `{"source","data"}`) |
 //! | `CITRATE_LORA_OUT` | where the trained adapter must be written |
 //! | `CITRATE_LORA_ROUND_ID` | the round, `0x` hex (a seed source) |
 //!
 //! No `CITRATE_TRAINING_*` variable (the worker key, its keystore passphrase or path) reaches the
-//! program. The program must write a GGUF LoRA adapter with the same tensors as the start
+//! program, nor `CITRATE_FL_MANAGED_CONFIG` (which names the consent and events files). The program must write a GGUF LoRA adapter with the same tensors as the start
 //! adapter to `CITRATE_LORA_OUT` and exit 0 within the timeout.
 
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub struct TrainRequest {
     pub base_model: PathBuf,
     pub start_adapter: PathBuf,
     pub dataset: PathBuf,
+    /// What `dataset` is (`CITRATE_LORA_DATASET_FORMAT`).
+    pub dataset_format: String,
     pub out: PathBuf,
     pub round_id_hex: String,
 }
@@ -73,6 +76,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
 const STDERR_TAIL: usize = 2048;
 /// Prefix of the worker's own configuration variables, its key among them; none reach the trainer.
 const WORKER_ENV_PREFIX: &str = "CITRATE_TRAINING_";
+/// The managed-mode config variable; it names the consent and events files, so it is withheld too.
+pub const MANAGED_CONFIG_ENV: &str = "CITRATE_FL_MANAGED_CONFIG";
 
 impl CommandTrainer {
     pub fn new(program: impl Into<PathBuf>, timeout: Duration) -> std::io::Result<Self> {
@@ -138,6 +143,7 @@ impl LoraTrainer for CommandTrainer {
         cmd.env("CITRATE_LORA_BASE_MODEL", &req.base_model)
             .env("CITRATE_LORA_START_ADAPTER", &req.start_adapter)
             .env("CITRATE_LORA_DATASET", &req.dataset)
+            .env("CITRATE_LORA_DATASET_FORMAT", &req.dataset_format)
             .env("CITRATE_LORA_OUT", &req.out)
             .env("CITRATE_LORA_ROUND_ID", &req.round_id_hex)
             .stdin(std::process::Stdio::null())
@@ -149,7 +155,7 @@ impl LoraTrainer for CommandTrainer {
         for (name, _) in std::env::vars_os() {
             if name
                 .to_str()
-                .is_some_and(|n| n.starts_with(WORKER_ENV_PREFIX))
+                .is_some_and(|n| n.starts_with(WORKER_ENV_PREFIX) || n == MANAGED_CONFIG_ENV)
             {
                 cmd.env_remove(&name);
             }
@@ -204,6 +210,7 @@ mod tests {
             base_model: dir.join("base.gguf"),
             start_adapter: dir.join("start.gguf"),
             dataset: dir.join("data.jsonl"),
+            dataset_format: "citrate-agent-trajectory".into(),
             out: dir.join("out.gguf"),
             round_id_hex: "0xabc".into(),
         }
