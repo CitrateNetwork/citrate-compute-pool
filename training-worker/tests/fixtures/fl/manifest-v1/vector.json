@@ -1,0 +1,9 @@
+{
+  "about": "Shared test vector for citrate.dataset.manifest.v1 (citrate-core fl_datasets.rs MANIFEST_SCHEMA). The same files are committed in citrate-core; both sides must accept manifest.json and rows.jsonl byte for byte and compute these hashes.",
+  "contentHash": "0x4793d08563df377a39219891ffdd9e50356604c8c2d8f44014f7173ff0515251",
+  "manifestHash": "0xee06bc590f4eeae14d5132eaaf5ec607f88cced81afb3406542d165a229bb8fb",
+  "dataClass": "orchard-notes",
+  "dataset": "ds-0123456789abcdef",
+  "version": 2,
+  "rows": 3
+}
