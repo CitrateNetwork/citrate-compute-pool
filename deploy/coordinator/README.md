@@ -165,6 +165,84 @@ there is no privileged write path to secure.
 a lease lives 15 minutes (`LEASE_RENEW_WINDOW_SECS`) and the worker extends it
 with a heartbeat every 4 minutes while it trains (PBA-L3b-001).
 
+## Federated round catalogue (L8-WP20)
+
+Off unless `CITRATE_COORDINATOR_FL_ROUNDS` is set. When it is, the coordinator
+serves three read-only routes:
+
+| Route | Answer |
+|---|---|
+| `GET /v1/rounds` | `{"v":1,"rounds":[RoundCatalogEntry…],"issuedAt":N,"sig":"0x…"}` |
+| `GET /v1/rounds/{id}` | `{"v":1,"round":RoundCatalogEntry,"counts":{…},"issuedAt":N,"sig":"0x…"}` |
+| `GET /v1/rounds/{id}/adapter` | the merged adapter of a published round, with `x-citrate-sha256` and `x-citrate-record-digest` (only when `CITRATE_COORDINATOR_FL_DELTA_DIR` is set) |
+
+`sig` is EIP-191 (`personal_sign`) by the operator key over
+`keccak256(canonical JSON of the body without sig)`: object keys sorted by
+byte order at every depth, no whitespace, integers only. `v` is 27 or 28.
+`issuedAt`, `opensAt` and `closesAt` are unix seconds.
+
+**The round file** (`CITRATE_COORDINATOR_FL_ROUNDS`) holds only what the round
+config does not carry. Everything else in an entry (base model, start
+adapter, minimum participants, lease hours, FRL cluster id, ordinal, config
+hash) is read from the `lora_delta` jobs loaded from `jobs.json`, so add the
+round's jobs (`citrate-fl-round jobs`) first:
+
+```json
+[
+  {
+    "roundId": "0x…",
+    "title": "Cooperative tool-use round",
+    "kind": "cooperative",
+    "groupHash": null,
+    "dataClass": "hermes-conversations",
+    "loraRank": 16,
+    "opensAt": 1800000000,
+    "closesAt": 1800086400
+  }
+]
+```
+
+`kind` is `group`, `cooperative` or `open`; only a `group` round carries a
+`groupHash`. The coordinator refuses to start if an entry names a round with
+no valid job in the state, if that round's jobs disagree on config or
+`lease_secs`, or if a field is out of bounds (title 1 to 120 characters,
+`dataClass` of `a-z 0-9 -`, `loraRank` 1 to 256, `opensAt` before `closesAt`).
+
+**The operator key** signs every answer. All three are required with the round
+file; there is no unsigned catalogue and no raw-key fallback:
+
+| Variable | Value |
+|---|---|
+| `CITRATE_COORDINATOR_OPERATOR_KEYSTORE` | Web3 v3 keystore of the operator key |
+| `CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE` | a file holding its passphrase, mode 0400 or 0600 (refused if group or others can read it). Deliver it with systemd `LoadCredential=` and point this at `%d/<name>`, never `Environment=` |
+| `CITRATE_COORDINATOR_OPERATOR_ADDRESS` | the address the key must have; a different key refuses the boot |
+
+The address is the one the network profile publishes as
+`flCoordinator.operatorAddress`, which core checks every catalogue against.
+Custody of this key (owner decision L8-Q1: KMS-held, Citrate Inc. until Citrate
+Labs is incorporated) and the host belong to the default coordinator runbook
+(L8-WP25); this section only names what the binary reads.
+
+**Publishing a round's adapter.** Run the aggregator with its output in the
+rounds directory:
+
+```sh
+citrate-fl-round aggregate --config round.json --ordinal N \
+  --state /var/lib/citrate-coordinator/state.json \
+  --deltas "$CITRATE_COORDINATOR_FL_DELTA_DIR" --start start.gguf --rpc URL \
+  --out "$CITRATE_COORDINATOR_FL_DELTA_DIR/rounds/<round id hex, no 0x>"
+```
+
+The adapter route answers 404 until `bundle.json` is there. It serves the
+adapter only when the bundle names this round, ordinal and config hash, its
+roots and record digest follow from its leaves, and
+`merged-<adapter_sha256>.gguf` hashes to the bundle's `adapter_sha256`; otherwise
+409. Whether `FederatedRoundLedger` accepted the round on chain is checked by
+the consumer, which reads FRL itself; the coordinator does not claim it.
+
+**Rollback:** unset `CITRATE_COORDINATOR_FL_ROUNDS` and restart. The routes then
+do not exist; every other route is unchanged.
+
 ## Admission policy (PBA-L3b-001)
 
 Registration is unauthenticated and keys are free, so the coordinator does not
