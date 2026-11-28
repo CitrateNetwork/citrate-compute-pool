@@ -42,3 +42,26 @@ jobs:
         env:
           CARGO_INCREMENTAL: 0
         run: cargo test --workspace --locked
+
+  # L8-WP23: the device LoRA trainer ships on Apple silicon as well as Linux, so its crate is
+  # tested on an arm64 macOS runner too. It has no network or GPU dependencies.
+  lora-trainer-macos:
+    name: lora-trainer (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+
+      - name: cargo test (citrate-lora-trainer)
+        env:
+          CARGO_INCREMENTAL: 0
+        run: cargo test -p citrate-lora-trainer --locked

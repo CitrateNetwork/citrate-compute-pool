@@ -30,7 +30,9 @@
 pub mod belnap;
 pub mod dataset;
 pub mod delta;
-pub mod gguf;
+/// The GGUF LoRA adapter format is owned by the trainer crate (`citrate-lora-trainer`), so the
+/// trainer and the worker check adapters with one reader.
+pub use citrate_lora_trainer::gguf;
 pub mod managed;
 pub mod manifest_v1;
 pub mod round;

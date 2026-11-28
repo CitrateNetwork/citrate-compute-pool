@@ -46,6 +46,9 @@ hex = "0.4"
 sha2 = "0.10"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# L8-WP20: the catalogue operator's keystore passphrase is wiped on drop. Already
+# in the lock through the worker crate, so no new package.
+zeroize = "1.8"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

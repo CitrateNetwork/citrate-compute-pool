@@ -32,6 +32,22 @@
 //!   does not exist.
 //! - `CITRATE_COORDINATOR_FL_MAX_DELTA_BYTES` — operator cap per artifact
 //!   (default 256 MiB; the round's own `max_values` bound applies too).
+//!
+//! Round catalogue (L8-WP20), off unless `CITRATE_COORDINATOR_FL_ROUNDS` is set:
+//!
+//! - `CITRATE_COORDINATOR_FL_ROUNDS` — the operator's round file, a JSON array
+//!   of `fl_catalog::RoundMeta`. Setting it serves `GET /v1/rounds` and
+//!   `GET /v1/rounds/{id}`; with `CITRATE_COORDINATOR_FL_DELTA_DIR` also set,
+//!   `GET /v1/rounds/{id}/adapter` serves published rounds from
+//!   `<delta dir>/rounds/<round id hex>/`. Every entry must match the
+//!   `lora_delta` jobs in the state, or the coordinator refuses to start.
+//! - `CITRATE_COORDINATOR_OPERATOR_KEYSTORE` — Web3 v3 keystore of the key that
+//!   signs the catalogue.
+//! - `CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE` — a file holding its
+//!   passphrase, readable by the service only (systemd `LoadCredential`).
+//! - `CITRATE_COORDINATOR_OPERATOR_ADDRESS` — the address the key must have.
+//!   All three are required when the catalogue is on; there is no unsigned
+//!   catalogue and no raw-key fallback.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -99,7 +115,11 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let mut app = router(coord.clone());
-    if let Ok(dir) = std::env::var("CITRATE_COORDINATOR_FL_DELTA_DIR") {
+    let delta_dir = std::env::var("CITRATE_COORDINATOR_FL_DELTA_DIR").ok();
+    if let Some(catalog) = catalog_from_env(&coord, delta_dir.as_deref())? {
+        app = app.merge(catalog);
+    }
+    if let Some(dir) = delta_dir {
         let max = match std::env::var("CITRATE_COORDINATOR_FL_MAX_DELTA_BYTES") {
             Ok(raw) => raw.trim().parse::<u64>().map_err(|e| {
                 anyhow::anyhow!("CITRATE_COORDINATOR_FL_MAX_DELTA_BYTES={raw:?}: {e}")
@@ -122,6 +142,56 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// The round catalogue routes, when `CITRATE_COORDINATOR_FL_ROUNDS` is set.
+/// Fails closed: a round file without a loadable operator key, or with an
+/// entry that does not match the job state, stops the boot.
+fn catalog_from_env(
+    coord: &Arc<Coordinator>,
+    delta_dir: Option<&str>,
+) -> anyhow::Result<Option<axum::Router>> {
+    use citrate_training_coordinator::fl_catalog;
+    let Ok(rounds_file) = std::env::var("CITRATE_COORDINATOR_FL_ROUNDS") else {
+        if std::env::var_os("CITRATE_COORDINATOR_OPERATOR_KEYSTORE").is_some() {
+            tracing::warn!(
+                "CITRATE_COORDINATOR_OPERATOR_KEYSTORE is set but CITRATE_COORDINATOR_FL_ROUNDS \
+                 is not: the round catalogue is off and the key is not loaded"
+            );
+        }
+        return Ok(None);
+    };
+    let need = |k: &str| {
+        std::env::var(k).map_err(|_| {
+            anyhow::anyhow!("CITRATE_COORDINATOR_FL_ROUNDS is set, so {k} is required")
+        })
+    };
+    let keystore = need("CITRATE_COORDINATOR_OPERATOR_KEYSTORE")?;
+    let pass_file = need("CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE")?;
+    let declared = need("CITRATE_COORDINATOR_OPERATOR_ADDRESS")?;
+    let signer = fl_catalog::load_operator(
+        std::path::Path::new(&keystore),
+        std::path::Path::new(&pass_file),
+        &declared,
+    )
+    .map_err(|e| anyhow::anyhow!("operator key: {e}"))?;
+    let metas = fl_catalog::load_round_file(std::path::Path::new(&rounds_file))
+        .map_err(|e| anyhow::anyhow!("{rounds_file}: {e}"))?;
+    let catalog = fl_catalog::Catalog::build(&metas, &coord.snapshot())
+        .map_err(|e| anyhow::anyhow!("{rounds_file}: {e}"))?;
+    let published = delta_dir.map(|d| std::path::Path::new(d).join("rounds"));
+    tracing::info!(
+        rounds = catalog.len(),
+        operator = ?signer.address(),
+        adapters = published.is_some(),
+        "federated round catalogue enabled"
+    );
+    Ok(Some(fl_catalog::catalog_router(
+        coord.clone(),
+        Arc::new(catalog),
+        Arc::new(signer),
+        published,
+    )))
 }
 
 fn policy_from_env() -> anyhow::Result<Policy> {
