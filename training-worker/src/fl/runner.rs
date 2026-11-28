@@ -228,6 +228,18 @@ fn read_bounded(what: &'static str, path: &Path, max: u64) -> Result<Vec<u8>, Lo
 
 /// Step 7 in managed mode: the mount holds exactly one layout and nothing else, its data class
 /// is the round's, and its rows are the ones its manifest commits to.
+///
+/// Residuals, recorded at review (L8-WP22):
+///
+/// - The check reads the rows here, but the trainer reads them again by path. A swap in
+///   between is not caught by this check. It is closed by the mount: core owns it and writes
+///   one version (L8-WP07), and the `fl-trainer` sandbox mounts it read-only (L2, L8-WP06).
+///   Running managed mode without that read-only mount re-opens the window.
+/// - The data class match is a consistency check, not an authorization. The class comes from
+///   the coordinator's payload and is outside the config hash. Authorization is the member's
+///   per-round consent (step 3) and core exporting only the version chosen for that round.
+/// - The rows stay in worker memory as plaintext and are not zeroized, as on the operator path.
+///   The export's plaintext lifetime is audited in L8-WP07.
 fn check_mount(mount: &Path, round_class: Option<&str>) -> Result<CheckedDataset, LoraRunError> {
     let Some(round_class) = round_class else {
         return Err(LoraRunError::Dataset(
