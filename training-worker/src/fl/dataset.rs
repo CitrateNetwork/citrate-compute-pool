@@ -7,7 +7,7 @@
 //!
 //! ```json
 //! {"messages": [...unchanged...],
-//!  "tools": ["memory_search", ...the 35 parity-v1 tool names...],
+//!  "tools": ["memory_search", ...the 74 parity-v1 tool names...],
 //!  "metadata": {"model": "...", "workflow": null, "step": null, "verifiers": ["..."],
 //!               "format": "citrate-fl-sft-v1", "tool_schema": "parity-v1",
 //!               "source": "hermes-verified", "split": "train", "example_id": "<sha256>"}}
@@ -22,7 +22,7 @@
 //!   to an item of the held-out manifest (by default the embedded toolcall-v2 manifest, which
 //!   citrate-core generates from its eval set) is dropped. The manifest carries hashes only.
 //! - **Only the shipping tool surface is trained.** An example that calls a tool outside the
-//!   35-tool parity-v1 schema (an MCP server's tool, a retired name) is dropped, as is one whose
+//!   74-tool parity-v1 schema (an MCP server's tool, a retired name) is dropped, as is one whose
 //!   tool-call arguments are not a JSON object, or whose tool results do not answer a call.
 //! - **No duplicates.** Rows are keyed by the sha256 of their messages; a repeat is dropped.
 //! - Rows still pass [`super::runner::verify_dataset`], so the device runner accepts them.
@@ -44,9 +44,9 @@ pub const TOOL_SCHEMA: &str = "parity-v1";
 /// The source tag of rows made from a member's own verified trajectories.
 pub const SOURCE_HERMES: &str = "hermes-verified";
 
-/// The 35 tools of citrate-core `src/agent/parity/parity-v1.json` (`tools[].name`, in order):
-/// the core-hosted tool surface the shipping agent offers.
-pub const PARITY_V1_TOOLS: [&str; 35] = [
+/// The 74 tools of citrate-core `src/agent/parity/parity-v1.json` (`tools[].name`, in order) at
+/// core main 077090e7: the core-hosted tool surface the shipping agent offers.
+pub const PARITY_V1_TOOLS: [&str; 74] = [
     "memory_search",
     "memory_recall",
     "app_navigate",
@@ -59,6 +59,13 @@ pub const PARITY_V1_TOOLS: [&str; 35] = [
     "group_roster",
     "group_create",
     "group_invite",
+    "group_join_propose",
+    "group_invites_list",
+    "group_invite_revoke",
+    "group_role_propose",
+    "cluster_read",
+    "cluster_mesh_propose",
+    "cluster_add_machine_open",
     "directory_find",
     "skills_list",
     "skill_write",
@@ -76,6 +83,38 @@ pub const PARITY_V1_TOOLS: [&str; 35] = [
     "explain_tx",
     "fl_round_plan",
     "fl_round_start",
+    "fl_terms_read",
+    "fl_consent_list",
+    "fl_consent_withdraw",
+    "fl_eligibility",
+    "fl_envelope_read",
+    "fl_envelope_propose",
+    "fl_adapter_gate_read",
+    "fl_adapter_load_propose",
+    "fl_adapter_unload",
+    "fl_dataset_list",
+    "fl_dataset_create",
+    "fl_dataset_sample",
+    "fl_dataset_clean_propose",
+    "fl_dataset_publish_propose",
+    "fl_round_draft_read",
+    "fl_offers_list",
+    "fl_join_propose",
+    "fl_round_open_propose",
+    "fl_payouts_list",
+    "fl_withdraw_propose",
+    "fl_claim_propose",
+    "fl_dispute_propose",
+    "fl_round_status",
+    "fl_lease_explain",
+    "fl_history_read",
+    "fl_patronage_read",
+    "fl_dataset_pii_scan",
+    "fl_dataset_license_check",
+    "fl_source_check",
+    "fl_collect_plan",
+    "worker_terms_propose",
+    "round_draft_propose",
     "belnap_codec",
     "gsheets_read",
     "gsheets_append",
@@ -89,7 +128,7 @@ pub const TOOLCALL_V2_HELDOUT: &str = include_str!("../../fl-data/toolcall-v2.he
 /// Its sha256. citrate-core's `heldout.test.ts` regenerates the file from the eval set; a new
 /// copy here must come with a new pin.
 pub const TOOLCALL_V2_HELDOUT_SHA256: &str =
-    "a8b32532830d5ce98593e5bab81154ff2ab9e1579b0221a1985a6cad76c354c3";
+    "212a4dae0644e0be07254612a1c09b82791ca11a023a14b9f5ee93041b68127a";
 /// The manifest format this module reads.
 pub const HELDOUT_FORMAT: &str = "citrate-heldout-v1";
 

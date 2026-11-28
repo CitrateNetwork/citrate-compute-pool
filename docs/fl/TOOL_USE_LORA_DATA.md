@@ -82,7 +82,7 @@ must emit verbatim.
 |---|---|---|---|
 | Licence | CC-BY-4.0, gated, "research purposes" note | CC-BY-4.0, derived from xLAM | the member's own data, D-29 consent per round |
 | Turn shape | single call, no result, no answer | single turn, no call | full turn: call, result, answer |
-| Tool surface | 3,673 public APIs | same | the 35 parity-v1 tools |
+| Tool surface | 3,673 public APIs | same | the 74 parity-v1 tools (core main 077090e7) |
 | Quality filter | APIGen checks | inherited | every workflow verifier passed (D-22) |
 | Teaches | argument filling, multiple and parallel calls | when not to call | our tools, our result shapes, how answers cite results |
 | Risk | licence questions; style drift toward generic APIs | inherits xLAM's | small and narrow per device; privacy, handled by redaction and consent |
