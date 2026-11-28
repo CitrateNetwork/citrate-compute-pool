@@ -192,6 +192,31 @@ fn the_files_must_be_a_model_and_an_adapter_for_it() {
 }
 
 #[test]
+fn the_architecture_name_is_a_short_identifier() {
+    let a = adapter(&good_pair());
+    let (too_long, longest) = ("g".repeat(33), "g".repeat(32));
+    for arch in [
+        "",
+        "Gemma4",
+        "gemma4\u{1b}[31m",
+        "gemma 4",
+        "gemma4\n",
+        too_long.as_str(),
+    ] {
+        let b = header(&model_kv(arch), &[("blk.0.attn_q.weight", vec![8, 6])]);
+        assert!(
+            layout_err(&b, &a).contains("not a short identifier"),
+            "{arch:?}"
+        );
+    }
+    for arch in ["gemma4", "llama", "qwen3moe", "t5encoder", longest.as_str()] {
+        let b = header(&model_kv(arch), &[("blk.0.attn_q.weight", vec![8, 6])]);
+        let a = header(&adapter_kv(arch), &good_pair());
+        assert!(check_layout(&b, &a).is_ok(), "{arch:?}");
+    }
+}
+
+#[test]
 fn a_quantized_adapter_tensor_is_refused() {
     let b = base();
     let mut a = adapter(&good_pair());

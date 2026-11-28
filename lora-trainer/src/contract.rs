@@ -104,6 +104,15 @@ where
     let start_adapter = env.file(ENV_START_ADAPTER)?;
     let dataset = env.file(ENV_DATASET)?;
     let out = env.path(ENV_OUT)?;
+    let dir_ok = out
+        .parent()
+        .is_some_and(|d| !d.as_os_str().is_empty() && d.is_dir());
+    if !dir_ok {
+        return Err(ContractError::NoOutputDir {
+            var: ENV_OUT,
+            path: out.display().to_string(),
+        });
+    }
     let round_id = parse_round_id(&env.value(ENV_ROUND_ID)?.to_string_lossy())?;
     Ok(TrainInputs {
         base_model,
@@ -117,13 +126,13 @@ where
 /// `0x` and exactly 64 hex digits, either case.
 pub fn parse_round_id(s: &str) -> Result<[u8; 32], ContractError> {
     let bad = || ContractError::BadRoundId(s.to_string());
-    let hex = s.trim_start_matches("0x");
+    let hex = s.strip_prefix("0x").ok_or_else(bad)?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad());
+    }
     let mut out = [0u8; 32];
     for (i, byte) in out.iter_mut().enumerate() {
-        let Some(pair) = hex.get(2 * i..2 * i + 2) else {
-            break;
-        };
-        *byte = u8::from_str_radix(pair, 16).map_err(|_| bad())?;
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
     }
     Ok(out)
 }
@@ -142,6 +151,9 @@ impl Env {
         for (name, value) in vars {
             // A name that is not UTF-8 cannot be one of ours, nor the worker's.
             let Some(name) = name.to_str() else { continue };
+            if name.starts_with(WORKER_ENV_PREFIX) {
+                return Err(ContractError::WorkerEnvPresent(name.to_string()));
+            }
             if name.starts_with("CITRATE_LORA_") {
                 kept.push((name.to_string(), value));
             }
@@ -163,7 +175,14 @@ impl Env {
     }
 
     fn path(&self, var: &'static str) -> Result<PathBuf, ContractError> {
-        Ok(PathBuf::from(self.value(var)?))
+        let p = PathBuf::from(self.value(var)?);
+        if !p.is_absolute() {
+            return Err(ContractError::NotAbsolute {
+                var,
+                path: p.display().to_string(),
+            });
+        }
+        Ok(p)
     }
 
     fn file(&self, var: &'static str) -> Result<PathBuf, ContractError> {

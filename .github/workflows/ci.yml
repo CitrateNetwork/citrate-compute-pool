@@ -47,7 +47,7 @@ jobs:
   # tested on an arm64 macOS runner too. It has no network or GPU dependencies.
   lora-trainer-macos:
     name: lora-trainer (macOS arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     permissions:
       contents: read

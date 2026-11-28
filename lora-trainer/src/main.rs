@@ -68,6 +68,10 @@ fn train() -> ExitCode {
         Ok(r) => r,
         Err(e) => return fail(EXIT_INPUT, &e.to_string()),
     };
-    let _ = (report, EXIT_CANNOT_TRAIN);
-    ExitCode::SUCCESS
+    // Exhaustive on purpose: the engine work package that adds a trainable verdict must add
+    // the training arm here, beside it.
+    let verdict = probe::verdict(&report.architecture);
+    match &verdict {
+        probe::Verdict::NoEngine { .. } => fail(EXIT_CANNOT_TRAIN, &verdict.reason()),
+    }
 }

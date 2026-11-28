@@ -9,9 +9,9 @@
 //! - [`gguf`] is the GGUF LoRA adapter reader and writer, shared with the worker so both sides
 //!   check adapters the same way;
 //! - [`probe`] decides whether this build can train a round's base model and start adapter on
-//!   this machine, and says why not when it cannot. citrate-core asks it before a member joins
-//!   (`citrate-lora-trainer --probe`), so Train together shows the reason instead of a control
-//!   that would fail.
+//!   this machine, and says why not when it cannot. It is the probe citrate-core is to ask
+//!   before a member joins (`citrate-lora-trainer --probe`, wired in L8-WP06 and WP10), so Train
+//!   together shows the reason instead of a control that would fail.
 //!
 //! What this build does not have is a training engine. The spike in
 //! `.agentile/adrs/ADR-L8-WP23-lora-trainer.md` found that neither candidate trains a LoRA on

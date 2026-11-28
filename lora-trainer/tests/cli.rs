@@ -164,9 +164,10 @@ fn bad_inputs_exit_2_and_name_the_variable() {
 #[test]
 fn worker_key_in_the_environment_is_refused_without_echoing_it() {
     let fx = Fixture::new("key");
-    let secret = "0x4c0883a69102937d6231471b5dbb6204fe512961708279f3c7c9b0ab2a6f0e71";
+    // A stand-in value, built at run time: a key-shaped literal in the tree trips secret scanning.
+    let secret = format!("0x{}", "5ac3".repeat(16));
     for args in [&[][..], &["--probe"][..]] {
-        let o = run(fx.command().args(args).env("CITRATE_TRAINING_KEY", secret));
+        let o = run(fx.command().args(args).env("CITRATE_TRAINING_KEY", &secret));
         assert_eq!(o.status.code(), Some(2), "{args:?}");
         let err = stderr(&o);
         assert!(err.contains("CITRATE_TRAINING_KEY"), "{err}");
