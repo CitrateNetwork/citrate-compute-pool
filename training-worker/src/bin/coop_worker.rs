@@ -313,7 +313,21 @@ async fn managed_main(
             cfg.events_file.display()
         )
     })?);
-    let wallet = wallet?;
+    let wallet = match wallet {
+        Ok(w) => w,
+        Err(e) => {
+            // The events file gets a fixed reason: a key-parsing error can quote part of
+            // what it failed to parse, and that stays in the worker's own log only.
+            let _ = events.emit(
+                citrate_training_worker::events::WorkerEventKind::Stopped,
+                None,
+                "could not load the worker key; see the worker log",
+                None,
+                None,
+            );
+            return Err(e.into());
+        }
+    };
     wallet.log_load_warnings();
     let worker = Arc::new(ManagedWorker::new(&cfg, wallet.clone(), events));
     let client = CoordinatorClient::new(&cfg.coordinator_url, wallet);

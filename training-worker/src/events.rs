@@ -294,8 +294,11 @@ pub fn classify(topic0: H256) -> EventKind {
 // citrate-core starts the device worker in managed mode and reads what it did from one JSONL
 // file named by the managed config (`eventsFile`). Each line is one [`WorkerEvent`], the
 // `WorkerEvent` TS type core renders (`src/fl/together/types.ts`): `seq` increases by one per
-// line, `at` is unix milliseconds. The worker only appends; core may truncate the file, and the
-// next event then continues the sequence it last wrote, so core never reads a number twice.
+// line, `at` is unix milliseconds. The worker only appends. Core may truncate the file while
+// the worker runs, and the next event continues the sequence, so core never reads a number
+// twice. A new worker process continues from the last `seq` left in the file; if core
+// truncated it to empty before starting the worker, that run starts again at 1, and its first
+// line is `registered`, which is where core resets its cursor.
 
 /// What happened, in the words core shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

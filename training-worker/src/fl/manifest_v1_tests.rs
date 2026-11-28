@@ -250,3 +250,27 @@ fn data_class_and_id_rules_follow_core() {
     assert!(is_hash(&format!("0x{}", "ab".repeat(32))));
     assert!(!is_hash(&format!("0x{}", "AB".repeat(32))));
 }
+
+/// Mutation-testing pass: each rule below had no test that failed when it was removed.
+#[test]
+fn version_zero_a_malformed_prev_and_an_empty_version_are_refused() {
+    let mut g = Gen(0x5eed_0004);
+    let (m, r) = build(&mut g, "orchard-notes");
+    let base = parse_manifest(&m).expect("parse");
+
+    let mut v0 = base.clone();
+    v0.version = 0;
+    let e = verify(&serde_json::to_vec(&v0).expect("ser"), &r).expect_err("version 0");
+    assert!(e.contains("version"), "{e}");
+
+    let mut prev = base.clone();
+    prev.prev = "0x1234".into();
+    let e = verify(&serde_json::to_vec(&prev).expect("ser"), &r).expect_err("short prev");
+    assert!(e.contains("prev"), "{e}");
+
+    let mut empty = base;
+    empty.rows = 0;
+    empty.content_hash = super::super::hex0x(&sha256(b""));
+    let e = verify(&serde_json::to_vec(&empty).expect("ser"), b"").expect_err("no rows");
+    assert!(e.contains("no rows"), "{e}");
+}

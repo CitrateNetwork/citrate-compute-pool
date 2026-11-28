@@ -201,7 +201,29 @@ fn read_bounded(what: &'static str, path: &Path, max: u64) -> Result<Vec<u8>, Lo
             meta.len()
         )));
     }
-    Ok(std::fs::read(path)?)
+    // Read the file that was checked: the open file must be the same one (device and inode),
+    // so a swap between the check and the read is refused, and no more than `max` is read.
+    use std::io::Read;
+    let f = std::fs::File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = f.metadata()?;
+        if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+            return Err(LoraRunError::Dataset(format!(
+                "{what} at {} changed while it was being read",
+                path.display()
+            )));
+        }
+    }
+    let mut bytes = Vec::new();
+    f.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(LoraRunError::Dataset(format!(
+            "{what} grew past the {max}-byte limit while it was being read"
+        )));
+    }
+    Ok(bytes)
 }
 
 /// Step 7 in managed mode: the mount holds exactly one layout and nothing else, its data class
