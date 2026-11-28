@@ -10,7 +10,10 @@
 //! 5. a trainer is configured;
 //! 6. the base model and start adapter are staged locally and hash-verify;
 //! 7. the dataset is a verified trajectory export (every line carries the
-//!    verifiers that passed it) and is not empty.
+//!    verifiers that passed it) and is not empty; in managed mode, the dataset
+//!    mount holds exactly one core-exported version whose rows hash to its
+//!    manifest's `contentHash` ([`super::manifest_v1`]), or one verified
+//!    trajectory export, and its data class is the one the job names.
 //!
 //! After training, the trained adapter must have exactly the start adapter's
 //! layout; the delta is computed, bounded, encoded, committed and signed.
@@ -21,6 +24,7 @@ use serde::Deserialize;
 
 use super::delta::{self, Artifact};
 use super::gguf::Adapter;
+use super::manifest_v1;
 use super::round::{LoraDeltaPayload, LoraDeltaResult, TASK_LORA_DELTA};
 use super::trainer::{LoraTrainer, TrainRequest};
 use super::{hex0x, sha256, sha256_file, Addr, B32};
@@ -150,6 +154,15 @@ pub fn verify_dataset(bytes: &[u8]) -> Result<u64, String> {
     Ok(n)
 }
 
+/// What `DeviceConfig::dataset` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatasetKind {
+    /// Operator mode: a verified trajectory export file (`CITRATE_FL_DATASET`).
+    Export,
+    /// Managed mode: the dataset mount directory core writes one version into.
+    Mount,
+}
+
 /// Device-side configuration (member/operator controlled, never job controlled).
 #[derive(Debug, Clone)]
 pub struct DeviceConfig {
@@ -157,7 +170,105 @@ pub struct DeviceConfig {
     /// `<store>/contributed/`, `<store>/scratch/`.
     pub store: PathBuf,
     pub dataset: PathBuf,
+    pub dataset_kind: DatasetKind,
     pub consent_file: Option<PathBuf>,
+}
+
+/// A dataset that passed step 7, ready for the trainer.
+struct CheckedDataset {
+    /// The file the trainer reads.
+    path: PathBuf,
+    format: &'static str,
+    sha256: B32,
+    examples: u64,
+}
+
+fn read_bounded(what: &'static str, path: &Path, max: u64) -> Result<Vec<u8>, LoraRunError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| LoraRunError::NotStaged {
+        what,
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(LoraRunError::Dataset(format!(
+            "{what} at {} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > max {
+        return Err(LoraRunError::Dataset(format!(
+            "{} bytes exceeds the {max}-byte limit",
+            meta.len()
+        )));
+    }
+    Ok(std::fs::read(path)?)
+}
+
+/// Step 7 in managed mode: the mount holds exactly one layout and nothing else, its data class
+/// is the round's, and its rows are the ones its manifest commits to.
+fn check_mount(mount: &Path, round_class: Option<&str>) -> Result<CheckedDataset, LoraRunError> {
+    let Some(round_class) = round_class else {
+        return Err(LoraRunError::Dataset(
+            "the job names no data class, so no dataset can be matched to it".into(),
+        ));
+    };
+    let mut names = Vec::new();
+    let entries = std::fs::read_dir(mount).map_err(|e| LoraRunError::NotStaged {
+        what: "the dataset mount",
+        path: mount.display().to_string(),
+        detail: e.to_string(),
+    })?;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Err(LoraRunError::Dataset(format!(
+                "the dataset mount holds {:?}, which is not a regular file",
+                entry.file_name()
+            )));
+        }
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    let manifest_layout = [manifest_v1::MANIFEST_FILE, manifest_v1::ROWS_FILE];
+    let (dataset_class, checked) = if names == manifest_layout {
+        let m = read_bounded(
+            "the dataset manifest",
+            &mount.join(manifest_v1::MANIFEST_FILE),
+            manifest_v1::MAX_MANIFEST_BYTES,
+        )?;
+        let rows_path = mount.join(manifest_v1::ROWS_FILE);
+        let rows = read_bounded("the dataset rows", &rows_path, MAX_DATASET_BYTES)?;
+        let v = manifest_v1::verify(&m, &rows).map_err(LoraRunError::Dataset)?;
+        (
+            v.data_class,
+            CheckedDataset {
+                path: rows_path,
+                format: manifest_v1::FORMAT_MANIFEST_V1,
+                sha256: v.content_hash,
+                examples: u64::from(v.rows),
+            },
+        )
+    } else if names == [manifest_v1::TRAJECTORIES_FILE] {
+        let path = mount.join(manifest_v1::TRAJECTORIES_FILE);
+        let data = read_bounded("the trajectory export", &path, MAX_DATASET_BYTES)?;
+        let examples = verify_dataset(&data).map_err(LoraRunError::Dataset)?;
+        (
+            manifest_v1::TRAJECTORY_DATA_CLASS.to_string(),
+            CheckedDataset {
+                path,
+                format: manifest_v1::FORMAT_TRAJECTORY_EXPORT,
+                sha256: sha256(&data),
+                examples,
+            },
+        )
+    } else {
+        return Err(LoraRunError::Dataset(format!(
+            "the dataset mount must hold manifest.json and rows.jsonl, or trajectories.jsonl, \
+             and nothing else; it holds {names:?}"
+        )));
+    };
+    let _ = (dataset_class, round_class);
+    Ok(checked)
 }
 
 impl DeviceConfig {
@@ -170,6 +281,7 @@ impl DeviceConfig {
                 .unwrap_or_else(|_| "./fl".into())
                 .into(),
             dataset: dataset.into(),
+            dataset_kind: DatasetKind::Export,
             consent_file: std::env::var("CITRATE_FL_CONSENT_FILE")
                 .ok()
                 .map(Into::into),
@@ -261,6 +373,30 @@ impl LoraDeltaRunner {
         Ok(())
     }
 
+    /// Step 7 in operator mode, unchanged: a verified trajectory export file.
+    fn check_export(&self) -> Result<CheckedDataset, LoraRunError> {
+        let meta =
+            std::fs::metadata(&self.device.dataset).map_err(|e| LoraRunError::NotStaged {
+                what: "the trajectory export",
+                path: self.device.dataset.display().to_string(),
+                detail: e.to_string(),
+            })?;
+        if meta.len() > MAX_DATASET_BYTES {
+            return Err(LoraRunError::Dataset(format!(
+                "{} bytes exceeds the {MAX_DATASET_BYTES}-byte limit",
+                meta.len()
+            )));
+        }
+        let data = std::fs::read(&self.device.dataset)?;
+        let examples = verify_dataset(&data).map_err(LoraRunError::Dataset)?;
+        Ok(CheckedDataset {
+            path: self.device.dataset.clone(),
+            format: manifest_v1::FORMAT_TRAJECTORY_EXPORT,
+            sha256: sha256(&data),
+            examples,
+        })
+    }
+
     /// True when this job is a federated LoRA job this runner should handle.
     pub fn handles(job: &JobSpec) -> bool {
         job.payload.get("task").and_then(|t| t.as_str()) == Some(TASK_LORA_DELTA)
@@ -291,21 +427,11 @@ impl LoraDeltaRunner {
         let start_path = self.device.adapter_path(&cfg.start_adapter_sha256);
         verify_file("the start adapter", &start_path, &cfg.start_adapter_sha256)?;
 
-        let meta =
-            std::fs::metadata(&self.device.dataset).map_err(|e| LoraRunError::NotStaged {
-                what: "the trajectory export",
-                path: self.device.dataset.display().to_string(),
-                detail: e.to_string(),
-            })?;
-        if meta.len() > MAX_DATASET_BYTES {
-            return Err(LoraRunError::Dataset(format!(
-                "{} bytes exceeds the {MAX_DATASET_BYTES}-byte limit",
-                meta.len()
-            )));
-        }
-        let data = std::fs::read(&self.device.dataset)?;
-        let examples = verify_dataset(&data).map_err(LoraRunError::Dataset)?;
-        let dataset_sha256 = sha256(&data);
+        let dataset = match self.device.dataset_kind {
+            DatasetKind::Export => self.check_export()?,
+            DatasetKind::Mount => check_mount(&self.device.dataset, payload.data_class.as_deref())?,
+        };
+        let (examples, dataset_sha256) = (dataset.examples, dataset.sha256);
 
         let scratch = self.device.store.join("scratch");
         std::fs::create_dir_all(&scratch)?;
@@ -315,7 +441,8 @@ impl LoraDeltaRunner {
             .train(&TrainRequest {
                 base_model: base,
                 start_adapter: start_path.clone(),
-                dataset: self.device.dataset.clone(),
+                dataset: dataset.path.clone(),
+                dataset_format: dataset.format.to_string(),
                 out: out.clone(),
                 round_id_hex: round_hex.clone(),
             })

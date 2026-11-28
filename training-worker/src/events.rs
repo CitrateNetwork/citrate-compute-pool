@@ -11,6 +11,9 @@
 //! payload decode is the SDK's job (parseTrainingEvents) and
 //! is available to operators via offline analysis. This module
 //! is scoped to "recognize the event; reject noise".
+//!
+//! The second half of this module is the member-device worker's own events file
+//! ([`WorkerEventLog`]), which citrate-core reads in managed mode (L8-WP22).
 
 use ethereum_types::{H160, H256, U256};
 use sha3::{Digest, Keccak256};
@@ -286,6 +289,140 @@ pub fn classify(topic0: H256) -> EventKind {
     EventKind::Unknown
 }
 
+// ── Member-device worker events (managed mode, L8-WP22) ─────────────────
+//
+// citrate-core starts the device worker in managed mode and reads what it did from one JSONL
+// file named by the managed config (`eventsFile`). Each line is one [`WorkerEvent`], the
+// `WorkerEvent` TS type core renders (`src/fl/together/types.ts`): `seq` increases by one per
+// line, `at` is unix milliseconds. The worker only appends; core may truncate the file, and the
+// next event then continues the sequence it last wrote, so core never reads a number twice.
+
+/// What happened, in the words core shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerEventKind {
+    Registered,
+    Leased,
+    Declined,
+    Trained,
+    Submitted,
+    Verified,
+    Rejected,
+    Stopped,
+}
+
+/// One line of the events file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkerEvent {
+    pub seq: u64,
+    pub at: u64,
+    pub round_id: Option<String>,
+    pub kind: WorkerEventKind,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_hash: Option<String>,
+}
+
+/// The longest `detail` written, in characters; a longer reason is cut.
+pub const MAX_EVENT_DETAIL: usize = 1024;
+/// How much of an existing file is read back to find the last `seq`.
+const SEQ_TAIL_BYTES: u64 = 64 * 1024;
+
+/// The append-only events file.
+pub struct WorkerEventLog {
+    path: std::path::PathBuf,
+    state: parking_lot::Mutex<u64>,
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn last_seq(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let len = f.metadata()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(SEQ_TAIL_BYTES)))?;
+    let mut tail = Vec::new();
+    f.read_to_end(&mut tail)?;
+    let text = String::from_utf8_lossy(&tail);
+    Ok(text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<WorkerEvent>(l).ok())
+        .map(|e| e.seq)
+        .max()
+        .unwrap_or(0))
+}
+
+impl WorkerEventLog {
+    /// Open (or create, owner-only) the events file and continue its sequence.
+    pub fn open(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+        let path = path.into();
+        let seq = last_seq(&path)?;
+        let log = Self {
+            path,
+            state: parking_lot::Mutex::new(seq),
+        };
+        drop(log.file()?);
+        Ok(log)
+    }
+
+    fn file(&self) -> std::io::Result<std::fs::File> {
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        o.open(&self.path)
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// Append one event as one line, written with a single `write` so a reader never sees half
+    /// of it. Returns the event written.
+    pub fn emit(
+        &self,
+        kind: WorkerEventKind,
+        round_id: Option<String>,
+        detail: &str,
+        lease_id: Option<&str>,
+        delta_hash: Option<String>,
+    ) -> std::io::Result<WorkerEvent> {
+        use std::io::Write;
+        let mut seq = self.state.lock();
+        let ev = WorkerEvent {
+            seq: *seq + 1,
+            at: unix_ms(),
+            round_id,
+            kind,
+            detail: detail.chars().take(MAX_EVENT_DETAIL).collect(),
+            lease_id: lease_id.map(str::to_string),
+            delta_hash,
+        };
+        let mut line = serde_json::to_vec(&ev).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        let mut f = self.file()?;
+        f.write_all(&line)?;
+        f.flush()?;
+        *seq = ev.seq;
+        Ok(ev)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,5 +484,93 @@ mod tests {
             log_index: 7,
         };
         assert_eq!(log.dedup_key(), (H256::repeat_byte(0xBB), 7));
+    }
+
+    fn events_tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("worker-events-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        d.join("events.jsonl")
+    }
+
+    fn read_events(p: &std::path::Path) -> Vec<WorkerEvent> {
+        std::fs::read_to_string(p)
+            .expect("read")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("an event line"))
+            .collect()
+    }
+
+    #[test]
+    fn worker_events_are_one_json_line_each_in_core_shape() {
+        let p = events_tmp("shape");
+        let log = WorkerEventLog::open(&p).expect("open");
+        log.emit(
+            WorkerEventKind::Leased,
+            Some("0xab".into()),
+            "leased",
+            Some("fl-0-1"),
+            None,
+        )
+        .expect("emit");
+        log.emit(
+            WorkerEventKind::Trained,
+            Some("0xab".into()),
+            "trained",
+            Some("fl-0-1"),
+            Some("0xcd".into()),
+        )
+        .expect("emit");
+        let raw = std::fs::read_to_string(&p).expect("read");
+        let first = raw.lines().next().expect("line");
+        let v: serde_json::Value = serde_json::from_str(first).expect("json");
+        assert_eq!(v["seq"], 1);
+        assert_eq!(v["kind"], "leased");
+        assert_eq!(v["roundId"], "0xab");
+        assert_eq!(v["leaseId"], "fl-0-1");
+        assert!(v.get("deltaHash").is_none());
+        let evs = read_events(&p);
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[1].seq, 2);
+        assert_eq!(evs[1].delta_hash.as_deref(), Some("0xcd"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn the_sequence_continues_across_restarts_and_truncation() {
+        let p = events_tmp("seq");
+        {
+            let log = WorkerEventLog::open(&p).expect("open");
+            for _ in 0..3 {
+                log.emit(WorkerEventKind::Registered, None, "r", None, None)
+                    .expect("emit");
+            }
+        }
+        let log = WorkerEventLog::open(&p).expect("reopen");
+        assert_eq!(
+            log.emit(WorkerEventKind::Stopped, None, "s", None, None)
+                .expect("emit")
+                .seq,
+            4
+        );
+        // Core truncates the file after reading; the sequence still never repeats.
+        std::fs::write(&p, b"").expect("truncate");
+        assert_eq!(
+            log.emit(WorkerEventKind::Leased, None, "l", None, None)
+                .expect("emit")
+                .seq,
+            5
+        );
+        // A long reason is cut, never refused.
+        let long = "x".repeat(MAX_EVENT_DETAIL + 50);
+        let ev = log
+            .emit(WorkerEventKind::Declined, None, &long, None, None)
+            .expect("emit");
+        assert_eq!(ev.detail.chars().count(), MAX_EVENT_DETAIL);
     }
 }

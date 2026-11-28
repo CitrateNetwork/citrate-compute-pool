@@ -392,31 +392,62 @@ impl CoordinatorClient {
     /// (PBA-L3b-001 verifier finding). Must be called from a Tokio runtime.
     pub async fn poll_loop<F, Fut>(
         &self,
-        mut run: F,
+        run: F,
         should_continue: impl Fn() -> bool,
     ) -> Result<(), ClientError>
     where
         F: FnMut(JobSpec) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
     {
+        // A stop that never fires and an observer that records nothing: exactly the loop
+        // operator mode has always run.
+        let (_never, stop) = tokio::sync::watch::channel(false);
+        self.poll_loop_until(run, should_continue, stop, |_| {})
+            .await
+    }
+
+    /// [`Self::poll_loop`], plus two things managed mode needs (L8-WP22):
+    ///
+    /// - `stop`: when it turns `true` (core sent SIGTERM), the loop ends at once. A job in
+    ///   flight is dropped on its thread, which kills a trainer child it started, and is never
+    ///   submitted: its lease is left for the coordinator to reassign. The loop waits at most
+    ///   [`STOP_GRACE`] for the job to let go.
+    /// - `observe`: told each step ([`PollStep`]), so the caller can write the events file.
+    pub async fn poll_loop_until<F, Fut>(
+        &self,
+        mut run: F,
+        should_continue: impl Fn() -> bool,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+        observe: impl Fn(PollStep<'_>),
+    ) -> Result<(), ClientError>
+    where
+        F: FnMut(JobSpec) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
+    {
         let mut wait = self.backoff.initial;
-        while should_continue() {
+        loop {
+            let halt = !should_continue() || *stop.borrow();
+            if halt {
+                break;
+            }
             match self.lease().await {
                 Ok(Some(job)) => {
                     // Work arrived, so the next idle wait starts eager again.
                     wait = self.backoff.initial;
                     let id = job.id.clone();
                     tracing::info!(job = %id, "leased");
+                    observe(PollStep::Leased(&job));
                     // Run the job while heartbeating its lease. The first tick
                     // of `interval` fires immediately; skip it, the lease is
                     // fresh.
-                    let work = run_off_the_async_threads(run(job));
+                    let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+                    let work = run_off_the_async_threads(run(job), cancelled);
                     tokio::pin!(work);
                     let mut beat = tokio::time::interval(self.heartbeat_every);
                     beat.tick().await;
                     let outcome = loop {
                         tokio::select! {
-                            r = &mut work => break r,
+                            r = &mut work => break Some(r),
                             _ = beat.tick() => {
                                 if let Err(e) = self.heartbeat(&id).await {
                                     tracing::warn!(job = %id, error = %e, "heartbeat failed; will retry");
@@ -425,26 +456,47 @@ impl CoordinatorClient {
                         }
                     };
                     match outcome {
-                        Ok(payload) => match self.submit(&id, &payload).await {
-                            Ok(()) => tracing::info!(job = %id, "submitted"),
+                        None => {
+                            tracing::info!(job = %id, "stopped mid-job; the lease is left to expire");
+                            observe(PollStep::Abandoned(&id));
+                            return Ok(());
+                        }
+                        Some(Ok(payload)) => match self.submit(&id, &payload).await {
+                            Ok(()) => {
+                                tracing::info!(job = %id, "submitted");
+                                observe(PollStep::Submitted {
+                                    job: &id,
+                                    payload: &payload,
+                                });
+                            }
                             // Nothing to retry against: the lease is either gone
                             // or was never ours. Let it expire and move on.
-                            Err(e) => tracing::error!(job = %id, error = %e, "submit failed"),
+                            Err(e) => {
+                                tracing::error!(job = %id, error = %e, "submit failed");
+                                observe(PollStep::SubmitFailed {
+                                    job: &id,
+                                    error: &e,
+                                });
+                            }
                         },
-                        Err(e) => {
-                            tracing::error!(job = %id, error = %e, "job failed; letting the lease expire")
+                        Some(Err(e)) => {
+                            tracing::error!(job = %id, error = %e, "job failed; letting the lease expire");
+                            observe(PollStep::Failed {
+                                job: &id,
+                                error: &e,
+                            });
                         }
                     }
                 }
                 Ok(None) => {
                     tracing::debug!(?wait, "no work");
-                    tokio::time::sleep(wait).await;
+                    sleep_unless_stopped(wait, &mut stop).await;
                     wait = self.backoff.next(wait);
                 }
                 // A coordinator restart or a flaky link must not end the worker.
                 Err(e) => {
                     tracing::warn!(error = %e, ?wait, "coordinator unreachable; will retry");
-                    tokio::time::sleep(wait).await;
+                    sleep_unless_stopped(wait, &mut stop).await;
                     wait = self.backoff.next(wait);
                 }
             }
@@ -453,16 +505,67 @@ impl CoordinatorClient {
     }
 }
 
+/// How long a stopped poll loop waits for an in-flight job to let go.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// One step of [`CoordinatorClient::poll_loop_until`].
+#[derive(Debug)]
+pub enum PollStep<'a> {
+    /// A job was leased and is about to run.
+    Leased(&'a JobSpec),
+    /// The job's result was submitted.
+    Submitted { job: &'a JobId, payload: &'a str },
+    /// The coordinator refused the result.
+    SubmitFailed {
+        job: &'a JobId,
+        error: &'a ClientError,
+    },
+    /// The job declined or failed; it was not submitted.
+    Failed {
+        job: &'a JobId,
+        error: &'a anyhow::Error,
+    },
+    /// The loop was stopped mid-job; nothing was submitted.
+    Abandoned(&'a JobId),
+}
+
+/// Resolves once `stop` is `true`; never, if its sender is gone without that.
+async fn stopped(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    let sender_gone = stop.wait_for(|s| *s).await.is_err();
+    if sender_gone {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn sleep_unless_stopped(wait: Duration, stop: &mut tokio::sync::watch::Receiver<bool>) {
+    tokio::select! {
+        _ = tokio::time::sleep(wait) => {}
+        _ = stopped(stop) => {}
+    }
+}
+
 /// Drive `fut` to completion on a blocking-pool thread, so a job that blocks
 /// its thread (synchronous training) cannot starve the caller's task. The
 /// future still has the runtime's timers and I/O through the handle. A panic
 /// in the job becomes an `Err`, so the lease simply lapses.
-async fn run_off_the_async_threads<Fut>(fut: Fut) -> anyhow::Result<String>
+///
+/// When `cancel` turns `true`, the job's future is dropped on that thread at its next await
+/// point (a trainer child it started is killed on drop) and this returns an `Err`.
+async fn run_off_the_async_threads<Fut>(
+    fut: Fut,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<String>
 where
     Fut: std::future::Future<Output = anyhow::Result<String>> + Send + 'static,
 {
     let handle = tokio::runtime::Handle::current();
-    match tokio::task::spawn_blocking(move || handle.block_on(fut)).await {
+    let job = async move {
+        tokio::select! {
+            r = fut => r,
+            _ = stopped(&mut cancel) => Err(anyhow::anyhow!("stopped before the job finished")),
+        }
+    };
+    match tokio::task::spawn_blocking(move || handle.block_on(job)).await {
         Ok(r) => r,
         Err(e) => Err(anyhow::anyhow!("job task failed: {e}")),
     }

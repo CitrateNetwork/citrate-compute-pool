@@ -49,6 +49,16 @@
 //! Without them every `lora_delta` job is declined with the reason. Only the
 //! signed delta leaves the device; the trained adapter and the dataset stay.
 //!
+//! # Managed mode (citrate-core, L8-WP22)
+//!
+//! With `CITRATE_FL_MANAGED_CONFIG` naming core's `fl-worker/config.json`, the
+//! worker takes every setting from that file (`fl::managed`) and none of the
+//! variables above: setting one beside it is refused. It runs federated LoRA
+//! rounds only, on the one dataset version core exported to the mount, writes
+//! each step to the events file core reads, and on SIGTERM stops at once,
+//! leaving the lease in flight for the coordinator to reassign. The probe
+//! (`CITRATE_PROBE_PATH`) and the keystore variables are read as below.
+//!
 //! # Artifacts: staged on demand, from a mirror nobody trusts
 //!
 //! Jobs run against a local artifact store (`CITRATE_ARTIFACT_STORE`, default
@@ -64,9 +74,14 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use citrate_training_worker::coordinator_client::CoordinatorClient;
 use citrate_training_worker::coordinator_protocol::JobSpec;
+use citrate_training_worker::events::WorkerEventLog;
+use citrate_training_worker::fl::managed::{
+    operator_env_conflicts, ManagedConfig, ManagedWorker, MANAGED_CONFIG_ENV,
+};
 use citrate_training_worker::fl::runner::{DeviceConfig, LoraDeltaRunner};
 use citrate_training_worker::fl::trainer::{CommandTrainer, LoraTrainer};
 use citrate_training_worker::wallet::Wallet;
@@ -237,10 +252,123 @@ impl Executor {
 /// (PBA-L4-010).
 fn main() -> anyhow::Result<()> {
     let wallet = Wallet::from_env();
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(async_main(wallet))
+        .build()?;
+    let r = rt.block_on(async_main(wallet));
+    // A job that never reached an await point after a stop must not hold the exit.
+    rt.shutdown_timeout(Duration::from_secs(5));
+    r
+}
+
+/// Resolves on SIGTERM (how core stops the worker) or Ctrl-C. The handler is installed before
+/// this returns, so a SIGTERM sent any time after is seen.
+#[cfg(unix)]
+fn stop_signal() -> anyhow::Result<impl std::future::Future<Output = ()>> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    })
+}
+
+/// Resolves on Ctrl-C (no SIGTERM off unix).
+#[cfg(not(unix))]
+fn stop_signal() -> anyhow::Result<impl std::future::Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
+fn read_probe() -> anyhow::Result<String> {
+    let probe_path = std::env::var("CITRATE_PROBE_PATH").unwrap_or_else(|_| "./probe.json".into());
+    std::fs::read_to_string(&probe_path).map_err(|e| {
+        anyhow::anyhow!(
+            "could not read the probe at {probe_path}: {e}. Produce one with: \
+             cargo run --release -p nat-candle --example divergence_probe > probe.json"
+        )
+    })
+}
+
+/// Managed mode: every setting from core's config file, every step to its events file.
+async fn managed_main(
+    wallet: Result<Wallet, citrate_training_worker::wallet::WalletError>,
+    config_path: std::path::PathBuf,
+) -> anyhow::Result<()> {
+    let conflicts = operator_env_conflicts(|k| std::env::var_os(k).is_some());
+    if !conflicts.is_empty() {
+        anyhow::bail!(
+            "managed mode takes its settings from {} only; unset {}",
+            config_path.display(),
+            conflicts.join(", ")
+        );
+    }
+    let cfg = ManagedConfig::load(&config_path)?;
+    let stop_requested = stop_signal()?;
+    let events = Arc::new(WorkerEventLog::open(&cfg.events_file).map_err(|e| {
+        anyhow::anyhow!(
+            "could not open the events file {}: {e}",
+            cfg.events_file.display()
+        )
+    })?);
+    let wallet = wallet?;
+    wallet.log_load_warnings();
+    let worker = Arc::new(ManagedWorker::new(&cfg, wallet.clone(), events));
+    let client = CoordinatorClient::new(&cfg.coordinator_url, wallet);
+    tracing::info!(
+        worker = ?client.worker_id(),
+        coordinator = %cfg.coordinator_url,
+        config = %config_path.display(),
+        "starting in managed mode"
+    );
+    let probe = match read_probe() {
+        Ok(p) => p,
+        Err(e) => {
+            worker.stopped(&format!("{e:#}"));
+            return Err(e);
+        }
+    };
+    let reg = match client.register(&probe).await {
+        Ok(r) => r,
+        Err(e) => {
+            worker.stopped(&format!("could not register with the coordinator: {e}"));
+            return Err(e.into());
+        }
+    };
+    worker.registered(&format!(
+        "registered with the coordinator, rated {:?}",
+        reg.capability
+    ));
+
+    let (tx, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        stop_requested.await;
+        tracing::info!("stop requested; leaving any lease in flight");
+        let _ = tx.send(true);
+        // Keep the sender alive, so the stop stays visible to the loop.
+        std::future::pending::<()>().await;
+    });
+    let run = worker.clone();
+    let seen = worker.clone();
+    let result = client
+        .poll_loop_until(
+            move |job| {
+                let w = run.clone();
+                async move { w.run(job).await }
+            },
+            || true,
+            stop,
+            move |step| seen.observe(step),
+        )
+        .await;
+    match &result {
+        Ok(()) => worker.stopped("stopped"),
+        Err(e) => worker.stopped(&format!("stopped: {e}")),
+    }
+    tracing::info!("stopped");
+    result.map_err(Into::into)
 }
 
 async fn async_main(
@@ -251,6 +379,10 @@ async fn async_main(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    if let Some(path) = std::env::var_os(MANAGED_CONFIG_ENV) {
+        return managed_main(wallet, path.into()).await;
+    }
 
     let url = std::env::var("CITRATE_COORDINATOR_URL")
         .map_err(|_| anyhow::anyhow!("CITRATE_COORDINATOR_URL is required"))?;
