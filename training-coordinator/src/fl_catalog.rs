@@ -71,8 +71,8 @@ pub const MAX_ROUNDS_FILE_BYTES: u64 = 1 << 20;
 pub const MAX_BUNDLE_BYTES: u64 = 64 << 20;
 /// Largest merged adapter served.
 pub const MAX_ADAPTER_BYTES: u64 = 1 << 30;
-/// Verified adapters kept in memory (oldest dropped first).
-const ADAPTER_CACHE: usize = 4;
+/// Bytes of verified adapters kept in memory (oldest dropped first).
+const ADAPTER_CACHE_BYTES: usize = 1 << 30;
 const EIP191_PREFIX: &[u8] = b"\x19Ethereum Signed Message:\n32";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -524,8 +524,20 @@ struct CatalogApp {
     catalog: Arc<Catalog>,
     signer: Arc<OperatorSigner>,
     rounds: Option<PathBuf>,
+    /// Bundle verdicts by round, valid while the bundle file's stamp is
+    /// unchanged, so a GET flood re-reads nothing and logs a bad bundle once.
+    verdicts: Mutex<BTreeMap<B32, (Stamp, Verdict)>>,
+    /// Verified adapters by SHA-256, at most [`ADAPTER_CACHE_BYTES`].
     adapters: Mutex<Vec<(B32, Bytes)>>,
+    /// One cold adapter read at a time, so concurrent first requests do not
+    /// each hold a copy of the file.
+    adapter_load: tokio::sync::Mutex<()>,
 }
+
+/// A file's length and modification time.
+type Stamp = (u64, Option<std::time::SystemTime>);
+/// A bundle's verification result.
+type Verdict = Result<Published, String>;
 
 type Shared = Arc<CatalogApp>;
 
@@ -566,17 +578,64 @@ fn entry_of<'a>(app: &'a CatalogApp, id: &str) -> Result<(B32, &'a RoundCatalogE
     Ok((key, e))
 }
 
+/// The verified publication of `e`, from the verdict cache while the bundle
+/// file is unchanged. `Ok(None)`: not published (or no rounds directory).
 async fn published_off_runtime(
-    app: &CatalogApp,
+    app: &Shared,
+    key: B32,
     e: &RoundCatalogEntry,
 ) -> Result<Option<Published>, String> {
     let Some(rounds) = app.rounds.clone() else {
         return Ok(None);
     };
-    let e = e.clone();
-    tokio::task::spawn_blocking(move || load_published(&rounds, &e))
-        .await
-        .map_err(|e| e.to_string())?
+    let (app, e) = (Arc::clone(app), e.clone());
+    tokio::task::spawn_blocking(move || {
+        let path = round_dir(&rounds, &key).join("bundle.json");
+        let stamp: Stamp = match std::fs::metadata(&path) {
+            Ok(m) => (m.len(), m.modified().ok()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                app.verdicts.lock().remove(&key);
+                return Ok(None);
+            }
+            Err(err) => return Err(format!("bundle unreadable: {err}")),
+        };
+        if let Some((s, v)) = app.verdicts.lock().get(&key) {
+            if *s == stamp {
+                return v.clone().map(Some);
+            }
+        }
+        let v = match load_published(&rounds, &e) {
+            Ok(None) => return Ok(None),
+            Ok(Some(p)) => Ok(p),
+            Err(err) => {
+                tracing::warn!(round = %e.round_id, error = %err, "published bundle does not verify");
+                Err(err)
+            }
+        };
+        app.verdicts.lock().insert(key, (stamp, v.clone()));
+        v.map(Some)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn cached_adapter(app: &CatalogApp, sha: &B32) -> Option<Bytes> {
+    app.adapters
+        .lock()
+        .iter()
+        .find(|(k, _)| k == sha)
+        .map(|(_, b)| b.clone())
+}
+
+fn cache_adapter(app: &CatalogApp, sha: B32, b: &Bytes) {
+    if b.len() > ADAPTER_CACHE_BYTES {
+        return;
+    }
+    let mut cache = app.adapters.lock();
+    while cache.iter().map(|(_, x)| x.len()).sum::<usize>() + b.len() > ADAPTER_CACHE_BYTES {
+        cache.remove(0);
+    }
+    cache.push((sha, b.clone()));
 }
 
 async fn list(AxumState(app): AxumState<Shared>) -> Response {
@@ -594,16 +653,12 @@ async fn detail(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>)
     };
     let now = unix_now();
     let mut counts = round_counts(&app.coord.snapshot(), &key, now);
-    match published_off_runtime(&app, entry).await {
-        Ok(Some(p)) => {
-            counts.verified = p.participants;
-            counts.rejected = p.excluded;
-            counts.bundle_published = true;
-        }
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!(round = %entry.round_id, error = %e, "published bundle does not verify")
-        }
+    // A bundle that does not verify counts as unpublished (and was logged
+    // when its verdict was computed).
+    if let Ok(Some(p)) = published_off_runtime(&app, key, entry).await {
+        counts.verified = p.participants;
+        counts.rejected = p.excluded;
+        counts.bundle_published = true;
     }
     signed(
         &app,
@@ -612,11 +667,11 @@ async fn detail(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>)
 }
 
 async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>) -> Response {
-    let (_, entry) = match entry_of(&app, &id) {
+    let (key, entry) = match entry_of(&app, &id) {
         Ok(x) => x,
         Err((code, msg)) => return err(code, msg),
     };
-    let p = match published_off_runtime(&app, entry).await {
+    let p = match published_off_runtime(&app, key, entry).await {
         Ok(Some(p)) => p,
         Ok(None) => {
             return err(
@@ -624,54 +679,47 @@ async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>
                 "this round has no published bundle yet",
             )
         }
-        Err(e) => {
-            tracing::warn!(round = %entry.round_id, error = %e, "published bundle does not verify");
-            return err(StatusCode::CONFLICT, "the published round does not verify");
-        }
+        // Logged once, when the verdict was computed.
+        Err(_) => return err(StatusCode::CONFLICT, "the published round does not verify"),
     };
     // Keyed by content: a re-published round with a new adapter never meets
     // the old bytes.
     let want = p.adapter_sha256;
-    let cached = app
-        .adapters
-        .lock()
-        .iter()
-        .find(|(k, _)| *k == want)
-        .map(|(_, b)| b.clone());
-    let bytes = match cached {
+    let bytes = match cached_adapter(&app, &want) {
         Some(b) => b,
         None => {
-            let path = p.adapter_path.clone();
-            let read = tokio::task::spawn_blocking(move || read_capped(&path, MAX_ADAPTER_BYTES))
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|r| r);
-            let raw = match read {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(round = %entry.round_id, error = %e, "merged adapter unreadable");
-                    return err(
-                        StatusCode::CONFLICT,
-                        "the published round has no readable adapter",
-                    );
+            let _one = app.adapter_load.lock().await;
+            match cached_adapter(&app, &want) {
+                Some(b) => b,
+                None => {
+                    let path = p.adapter_path.clone();
+                    let read =
+                        tokio::task::spawn_blocking(move || read_capped(&path, MAX_ADAPTER_BYTES))
+                            .await
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                            .and_then(|r| r);
+                    let raw = match read {
+                        Ok(b) => b,
+                        Err(e) => {
+                            tracing::warn!(round = %entry.round_id, error = %e, "merged adapter unreadable");
+                            return err(
+                                StatusCode::CONFLICT,
+                                "the published round has no readable adapter",
+                            );
+                        }
+                    };
+                    if sha256(&raw) != want {
+                        tracing::warn!(round = %entry.round_id, "merged adapter does not hash to the bundle");
+                        return err(
+                            StatusCode::CONFLICT,
+                            "the merged adapter does not match its bundle",
+                        );
+                    }
+                    let b = Bytes::from(raw);
+                    cache_adapter(&app, want, &b);
+                    b
                 }
-            };
-            if sha256(&raw) != want {
-                tracing::warn!(round = %entry.round_id, "merged adapter does not hash to the bundle");
-                return err(
-                    StatusCode::CONFLICT,
-                    "the merged adapter does not match its bundle",
-                );
             }
-            let b = Bytes::from(raw);
-            {
-                let mut cache = app.adapters.lock();
-                if cache.len() >= ADAPTER_CACHE {
-                    cache.remove(0);
-                }
-                cache.push((want, b.clone()));
-            }
-            b
         }
     };
     let mut r = Response::new(Body::from(bytes));
@@ -706,7 +754,9 @@ pub fn catalog_router(
         catalog,
         signer,
         rounds,
+        verdicts: Mutex::new(BTreeMap::new()),
         adapters: Mutex::new(Vec::new()),
+        adapter_load: tokio::sync::Mutex::new(()),
     });
     let mut r = Router::new()
         .route("/v1/rounds", get(list))

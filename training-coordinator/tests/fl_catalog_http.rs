@@ -646,6 +646,41 @@ async fn a_published_round_that_does_not_verify_is_not_served() {
     assert_eq!(r.status(), StatusCode::CONFLICT);
 }
 
+/// Bundle verdicts are cached per file stamp, never past a change: a bundle
+/// that was refused is served once the operator replaces it with a good one,
+/// and one that was served is refused once it is replaced with a bad one.
+#[tokio::test]
+async fn a_replaced_bundle_is_judged_again() {
+    let e = env("replaced", |_| {});
+    let good = publish(&e, &e.cfg, b"adapter");
+    let dir = round_dir(&e.rounds(), &e.cfg.round_id(ORDINAL));
+    let uri = format!("/v1/rounds/{}/adapter", e.id());
+    let status = |app: axum::Router, uri: String| async move {
+        app.oneshot(get(&uri)).await.expect("adapter").status()
+    };
+    // One app (and so one cache) across every change.
+    let app = e.app();
+    assert_eq!(status(app.clone(), uri.clone()).await, StatusCode::OK);
+
+    let mut bad = good.clone();
+    bad.record_digest = [0xee; 32];
+    std::fs::write(
+        dir.join("bundle.json"),
+        serde_json::to_vec(&bad).expect("b"),
+    )
+    .expect("w");
+    assert_eq!(status(app.clone(), uri.clone()).await, StatusCode::CONFLICT);
+    assert_eq!(status(app.clone(), uri.clone()).await, StatusCode::CONFLICT);
+    std::fs::write(
+        dir.join("bundle.json"),
+        serde_json::to_vec_pretty(&good).expect("b"),
+    )
+    .expect("w");
+    assert_eq!(status(app.clone(), uri.clone()).await, StatusCode::OK);
+    std::fs::remove_file(dir.join("bundle.json")).expect("rm");
+    assert_eq!(status(app, uri).await, StatusCode::NOT_FOUND);
+}
+
 /// Characterization: merging the catalogue changes none of the existing
 /// routes. `/v1/status` keeps its exact shape and the signed POST routes are
 /// still served by the base router.
