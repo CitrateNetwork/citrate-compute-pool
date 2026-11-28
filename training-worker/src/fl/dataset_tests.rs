@@ -86,7 +86,7 @@ fn the_fixture_converts_with_each_exclusion_counted() {
         }
     );
     assert_eq!(r.held_out_dataset, "toolcall-v2");
-    assert_eq!(r.held_out_items, 79);
+    assert_eq!(r.held_out_items, 90);
     assert_eq!(r.tool_calls.get("node_status"), Some(&1));
     assert_eq!(r.tool_calls.get("journal_append"), Some(&1));
     assert_eq!(r.tool_calls.len(), 2);
