@@ -6,8 +6,9 @@ members = [
     "pool-coordinator",
     "training-coordinator",
     "training-worker",
+    "lora-trainer",
 ]
-default-members = ["pool-coordinator", "training-coordinator", "training-worker"]
+default-members = ["pool-coordinator", "training-coordinator", "training-worker", "lora-trainer"]
 resolver = "2"
 
 [workspace.package]

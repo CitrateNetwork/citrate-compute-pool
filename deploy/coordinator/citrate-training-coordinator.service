@@ -23,6 +23,14 @@ Environment=RUST_LOG=info
 #Environment=CITRATE_COORDINATOR_MAX_WORKERS_PER_SOURCE=16
 # Highest tier granted to unvouched workers: probe (default) or federated.
 #Environment=CITRATE_COORDINATOR_OPEN_TIER=probe
+# L8-WP20 federated round catalogue (off unless the round file is set; see
+# deploy/coordinator/README.md). The passphrase arrives as a credential, never
+# as an environment value.
+#Environment=CITRATE_COORDINATOR_FL_ROUNDS=/var/lib/citrate-coordinator/rounds.json
+#Environment=CITRATE_COORDINATOR_OPERATOR_KEYSTORE=/etc/citrate-coordinator/operator.keystore.json
+#Environment=CITRATE_COORDINATOR_OPERATOR_ADDRESS=0x...
+#LoadCredential=operator-passphrase:/etc/citrate-coordinator/operator.passphrase
+#Environment=CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE=%d/operator-passphrase
 
 ExecStart=/usr/local/bin/citrate-training-coordinator
 
@@ -31,9 +39,11 @@ ExecStart=/usr/local/bin/citrate-training-coordinator
 Restart=always
 RestartSec=5
 
-# Hardening. The coordinator holds NO keys — worker identity is recovered from
-# each request's signature — so there is no secret here to protect. What these
-# protect is the box from the coordinator, not the coordinator from the box.
+# Hardening. Worker identity is recovered from each request's signature, so the
+# coordinator holds no worker keys. With the round catalogue on it holds one
+# secret, the operator signing key, unlocked from the keystore with the
+# LoadCredential passphrase above. What these protect is the box from the
+# coordinator, not the coordinator from the box.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
