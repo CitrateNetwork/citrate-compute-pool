@@ -180,6 +180,52 @@ fn worker_key_in_the_environment_is_refused_without_echoing_it() {
 }
 
 #[test]
+fn a_truncated_start_adapter_exits_2_in_both_modes() {
+    let fx = Fixture::new("truncated");
+    let path = fx.dir.join("start.gguf");
+    let bytes = std::fs::read(&path).expect("read");
+    // The two tensors' data is 4 * (16 + 12) bytes at the end; drop the last 20.
+    std::fs::write(&path, &bytes[..bytes.len() - 20]).expect("truncate");
+    for args in [&[][..], &["--probe"][..]] {
+        let o = run(fx.command().args(args));
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("lies outside the file"),
+            "{}",
+            stderr(&o)
+        );
+        assert!(o.stdout.is_empty(), "no report for a truncated adapter");
+    }
+    assert!(!fx.out().exists());
+}
+
+#[test]
+fn an_adapter_architecture_with_control_characters_is_not_echoed() {
+    let fx = Fixture::new("adapter-arch");
+    let s = |v: &str| Value::Str(v.into());
+    write_gguf(
+        &fx.dir.join("start.gguf"),
+        &[
+            ("general.architecture".into(), s("gemma4\u{1b}[2J\nforged")),
+            ("general.type".into(), s("adapter")),
+            ("adapter.type".into(), s("lora")),
+        ],
+        &[
+            ("blk.0.attn_q.weight.lora_a", vec![8, 2]),
+            ("blk.0.attn_q.weight.lora_b", vec![2, 6]),
+        ],
+    );
+    let o = run(fx.command().arg("--probe"));
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("not a short identifier"), "{err}");
+    assert!(
+        !err.contains('\u{1b}') && !err.contains("forged"),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn an_unknown_argument_is_a_usage_error() {
     let fx = Fixture::new("usage");
     for args in [&["--train"][..], &["--probe", "extra"][..]] {

@@ -225,6 +225,51 @@ fn a_quantized_adapter_tensor_is_refused() {
 }
 
 #[test]
+fn the_adapter_architecture_is_repeated_only_as_a_short_identifier() {
+    let b = base();
+    for arch in ["gemma4\u{1b}[31m", "gemma4\nforged line", "Gemma4", ""] {
+        let a = header(&adapter_kv(arch), &good_pair());
+        let m = layout_err(&b, &a);
+        assert!(
+            m.contains("is for an architecture that is not a short identifier"),
+            "{m}"
+        );
+        assert!(!m.contains('\u{1b}') && !m.contains('\n'), "{m:?}");
+    }
+    let llama = header(&adapter_kv("llama"), &good_pair());
+    assert!(layout_err(&b, &llama).contains("is for llama, the base model is gemma4"));
+}
+
+#[test]
+fn a_truncated_adapter_is_refused_like_the_worker_refuses_it() {
+    let values = [vec![0.0f32; 16], vec![0.0f32; 12]];
+    let out = [
+        OutTensor {
+            name: "blk.0.attn_q.weight.lora_a",
+            dims: &[8, 2],
+            values: &values[0],
+        },
+        OutTensor {
+            name: "blk.0.attn_q.weight.lora_b",
+            dims: &[2, 6],
+            values: &values[1],
+        },
+    ];
+    let bytes = encode_f32(&adapter_kv("gemma4"), &out).expect("encode");
+    let whole = read_header(Cursor::new(bytes.clone())).expect("read");
+    assert!(check_layout(&base(), &whole).is_ok());
+    // Keep the padded header and only part of the first tensor's data.
+    let cut = usize::try_from(whole.data_offset).expect("offset") + 8;
+    let truncated = read_header(Cursor::new(bytes[..cut].to_vec())).expect("header still reads");
+    match check_layout(&base(), &truncated) {
+        Err(ProbeError::Adapter(GgufError::TensorBounds(name))) => {
+            assert_eq!(name, "blk.0.attn_q.weight.lora_a")
+        }
+        other => panic!("expected a tensor bounds error, got {other:?}"),
+    }
+}
+
+#[test]
 fn no_engine_means_the_member_wording_and_no_training() {
     let report = probe_headers(&base(), &adapter(&good_pair())).expect("probe");
     assert!(!report.can_train);

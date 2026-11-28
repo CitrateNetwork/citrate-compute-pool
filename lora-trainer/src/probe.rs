@@ -122,8 +122,7 @@ pub fn check_layout(base: &Gguf, adapter: &Gguf) -> Result<(String, usize), Prob
         return bad("the base model names no general.architecture".into());
     };
     // The name reaches the member's screen in the reason; hold it to a short identifier.
-    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c);
-    if arch.is_empty() || arch.len() > MAX_ARCH_LEN || !arch.chars().all(plain) {
+    if !is_short_identifier(arch) {
         return bad(format!(
             "the base model's general.architecture is not a short identifier (a-z, 0-9, _ . -, at \
              most {MAX_ARCH_LEN} characters)"
@@ -141,9 +140,15 @@ pub fn check_layout(base: &Gguf, adapter: &Gguf) -> Result<(String, usize), Prob
     }
     let adapter_arch = adapter.get("general.architecture").and_then(Value::as_str);
     if adapter_arch != Some(arch) {
+        // Repeated only when it is a short identifier too: the adapter's header is as untrusted
+        // as the base model's, and this message reaches stderr and the worker's error.
+        let named = match adapter_arch {
+            None => "no architecture",
+            Some(a) if is_short_identifier(a) => a,
+            Some(_) => "an architecture that is not a short identifier",
+        };
         return bad(format!(
-            "the start adapter is for {}, the base model is {arch}",
-            adapter_arch.unwrap_or("no architecture")
+            "the start adapter is for {named}, the base model is {arch}"
         ));
     }
 
@@ -172,6 +177,9 @@ pub fn check_layout(base: &Gguf, adapter: &Gguf) -> Result<(String, usize), Prob
                 t.dims.len()
             ));
         }
+        // Header only, but the data must be there: the worker's `Adapter::load` refuses a
+        // truncated file, so the probe must not call one layout-compatible.
+        adapter.tensor_range(t).map_err(ProbeError::Adapter)?;
         let slot = pairs.entry(target).or_default();
         if is_a {
             slot.0 = Some(t);
@@ -211,6 +219,12 @@ pub fn check_layout(base: &Gguf, adapter: &Gguf) -> Result<(String, usize), Prob
         }
     }
     Ok((arch.to_string(), pairs.len()))
+}
+
+/// `a-z`, `0-9`, `_ . -`, 1 to [`MAX_ARCH_LEN`] characters: safe to repeat to the member.
+fn is_short_identifier(s: &str) -> bool {
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c);
+    !s.is_empty() && s.len() <= MAX_ARCH_LEN && s.chars().all(plain)
 }
 
 #[cfg(test)]
