@@ -170,3 +170,26 @@ fn a_roster_larger_than_the_precompile_accepts_is_refused() {
     c.roster.pop();
     c.validate().expect("1024 devices fit 0x0110");
 }
+
+/// Characterization: a payload that names no data class is the FL_ROUND_V1 payload, key for key,
+/// so a coordinator that does not set one (and every round so far) is read as before.
+#[test]
+fn a_payload_without_a_data_class_is_unchanged_on_the_wire() {
+    let p = LoraDeltaPayload::new(sample_config(), 7);
+    let v = serde_json::to_value(&p).expect("value");
+    let mut keys: Vec<&str> = v
+        .as_object()
+        .expect("object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["config", "ordinal", "round_id", "task"]);
+    // With a class it round-trips, and the class is outside the config hash.
+    let c = p.clone().with_data_class("orchard-notes");
+    let json = serde_json::to_string(&c).expect("json");
+    let back: LoraDeltaPayload = serde_json::from_str(&json).expect("parse");
+    assert_eq!(back.data_class.as_deref(), Some("orchard-notes"));
+    assert_eq!(back.config.config_hash(), p.config.config_hash());
+    back.validate().expect("still valid");
+}
