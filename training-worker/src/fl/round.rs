@@ -196,6 +196,12 @@ pub struct LoraDeltaPayload {
     #[serde(with = "hexser")]
     pub round_id: B32,
     pub config: RoundConfig,
+    /// The data class the round trains on (the coordinator's round catalogue `dataClass`). A
+    /// managed-mode device trains only on a dataset of exactly this class and declines a job
+    /// that names none. Not part of the config hash: absent, the payload is byte-identical to
+    /// the FL_ROUND_V1 payload, and an operator-mode device ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_class: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -215,7 +221,14 @@ impl LoraDeltaPayload {
             ordinal,
             round_id: config.round_id(ordinal),
             config,
+            data_class: None,
         }
+    }
+
+    /// The same payload, naming the round's data class.
+    pub fn with_data_class(mut self, data_class: impl Into<String>) -> Self {
+        self.data_class = Some(data_class.into());
+        self
     }
 
     /// The checks every consumer runs before trusting a payload.

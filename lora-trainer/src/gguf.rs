@@ -156,6 +156,27 @@ impl Gguf {
         self.get("general.type").and_then(Value::as_str) == Some("adapter")
             && self.get("adapter.type").and_then(Value::as_str) == Some("lora")
     }
+
+    /// The absolute byte range of tensor `t`'s data, checked to lie inside the file. Only F32,
+    /// F16 and BF16 tensors have a size this reader knows. A header-only reader (the probe) uses
+    /// this to refuse a truncated file the same way [`read_tensor_f32`] does.
+    pub fn tensor_range(&self, t: &TensorInfo) -> Result<std::ops::Range<u64>, GgufError> {
+        let bytes = t.byte_len().ok_or_else(|| GgufError::TensorType {
+            name: t.name.clone(),
+            ty: t.ggml_type,
+        })?;
+        let start = self
+            .data_offset
+            .checked_add(t.offset)
+            .ok_or_else(|| GgufError::TensorBounds(t.name.clone()))?;
+        let end = start
+            .checked_add(bytes)
+            .ok_or_else(|| GgufError::TensorBounds(t.name.clone()))?;
+        if end > self.file_len {
+            return Err(GgufError::TensorBounds(t.name.clone()));
+        }
+        Ok(start..end)
+    }
 }
 
 struct Cursor<R> {
@@ -346,22 +367,10 @@ pub fn read_tensor_f32<R: Read + Seek>(
     g: &Gguf,
     t: &TensorInfo,
 ) -> Result<Vec<f32>, GgufError> {
-    let bytes = t.byte_len().ok_or_else(|| GgufError::TensorType {
-        name: t.name.clone(),
-        ty: t.ggml_type,
-    })?;
-    let start = g
-        .data_offset
-        .checked_add(t.offset)
-        .ok_or_else(|| GgufError::TensorBounds(t.name.clone()))?;
-    let end = start
-        .checked_add(bytes)
-        .ok_or_else(|| GgufError::TensorBounds(t.name.clone()))?;
-    if end > g.file_len {
-        return Err(GgufError::TensorBounds(t.name.clone()));
-    }
-    r.seek(SeekFrom::Start(start))?;
-    let n = usize::try_from(bytes).map_err(|_| GgufError::TensorBounds(t.name.clone()))?;
+    let range = g.tensor_range(t)?;
+    r.seek(SeekFrom::Start(range.start))?;
+    let n = usize::try_from(range.end - range.start)
+        .map_err(|_| GgufError::TensorBounds(t.name.clone()))?;
     let mut buf = vec![0u8; n];
     r.read_exact(&mut buf)?;
     Ok(match t.ggml_type {

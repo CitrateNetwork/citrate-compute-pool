@@ -1,0 +1,6 @@
+# Reviewed false positives (gitleaks fingerprint = commit:file:rule:line).
+# 66435bd2 (L8-WP23 red commit) used a public Ethereum documentation test vector as a stand-in
+# worker key in lora-trainer/tests/cli.rs, to prove the trainer refuses CITRATE_TRAINING_KEY
+# without echoing it. It is not a credential of any Citrate system; the next commit builds the
+# stand-in at run time instead.
+66435bd21c50182a951108dc7cf36bffa8880d46:lora-trainer/tests/cli.rs:generic-api-key:167

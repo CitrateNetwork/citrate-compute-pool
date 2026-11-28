@@ -48,6 +48,52 @@ ignore = [
     # nothing — present-in-lockfile, NOT present-in-binary. Re-evaluate
     # (and prefer a bump) the moment a `quic` transport is enabled.
     "RUSTSEC-2026-0185",
+
+    # ─────────────────────────────────────────────────────────────────
+    # Dated acceptances (2026-11-28). EXPIRES 2027-01-31: the audit
+    # workflow fails once that date passes. Re-decide, do not renew by
+    # reflex. Every other advisory open on 2026-11-28 was closed by a
+    # semver-compatible bump in the same change (anyhow, event-listener,
+    # libp2p-gossipsub 0.49.5, memmap2, quinn-proto, quinn-udp, rustix,
+    # rustls 0.23.46, rustls-webpki, tokio, url, webpki-roots).
+    # ─────────────────────────────────────────────────────────────────
+    "RUSTSEC-2026-0387", # crypto-bigint 0.5.5 via k256 0.13: accepted until 2027-01-31, tracked in CitrateNetwork/citrate-security#204
+
+    # libp2p-gossipsub 0.49.5. Fixed in 0.50.1, which needs the libp2p 0.57
+    # umbrella bump (its own WP). In-binary in the worker mesh; a memory
+    # growth DoS, no key or secret on the path.
+    "RUSTSEC-2026-0534", # unbounded backoff state from PRUNE for unknown topics
+
+    # hickory-proto / hickory-resolver 0.25.2. Same path and rationale as
+    # REM-15a above: pulled by libp2p-mdns, which is not enabled, so
+    # `cargo tree -i hickory-proto --all-features -e normal` prints nothing
+    # (lockfile only, not in any binary). Clears with the libp2p 0.57 bump.
+    "RUSTSEC-2026-0487", # panic on malformed alpn in SVCB/HTTPS
+    "RUSTSEC-2026-0489", # panic on single-quote SVCB param
+    "RUSTSEC-2026-0490", # zone lexer panic on long token
+    "RUSTSEC-2026-0491", # memory amplification from header record counts
+    "RUSTSEC-2026-0504", # inverted NSEC3 comparison
+    "RUSTSEC-2026-0505", # NSEC3 owner not checked against zone
+    "RUSTSEC-2026-0511", # NXDOMAIN for empty non-terminal
+    "RUSTSEC-2026-0512", # unrelated signed RRset accepted
+    "RUSTSEC-2026-0514", # resolver returned records failing DNSSEC
+    "RUSTSEC-2026-0530", # parent-side NSEC at zone cut
+    "RUSTSEC-2026-0531", # child-side NSEC/NSEC3 for delegation
+    "RUSTSEC-2026-0532", # parent-side NSEC3 at zone cut
+    "RUSTSEC-2026-0549", # NSEC3 NODATA at apex
+    "RUSTSEC-2026-0550", # unsigned NSEC/NSEC3 in proof
+    "RUSTSEC-2026-0551", # other-class records marked secure
+
+    # zip 1.1.4. Pulled only by candle-core 0.8, which is behind the optional
+    # `candle-gpu` feature (off by default; not in the default build of any
+    # binary). The advisories concern archive extraction. Fixed in zip >= 9,
+    # which needs a candle bump (candle 0.11 is planned in L8-WP23b).
+    "RUSTSEC-2026-0367", # SUID/SGID preserved on extract
+    "RUSTSEC-2026-0368", # extract creates attacker symlinks
+    "RUSTSEC-2026-0369", # extract applies Unix permissions
+    "RUSTSEC-2026-0429", # extract aborts on symlink entry
+    "RUSTSEC-2026-0545", # AES entries without MAC check
+    "RUSTSEC-2026-0548", # stream reader local-header names
 ]
 
 # NOTE (CCP-06): the two OTHER advisories the 2026-09-02 audit flagged

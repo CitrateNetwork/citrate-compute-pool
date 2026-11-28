@@ -43,6 +43,9 @@ serde_json = { workspace = true }
 sha3 = { workspace = true }
 hex = "0.4"
 
+# L8-WP23: the GGUF LoRA adapter reader and writer, shared with the trainer.
+citrate-lora-trainer = { path = "../lora-trainer" }
+
 # The SHARED Q16.16 boundary kernel — the same crate `nat-types` re-exports, so
 # NAT, the chain and this worker are on one grid BY CONSTRUCTION rather than by
 # three matching reimplementations. Pinned by rev: the grid is a consensus
@@ -141,7 +144,8 @@ nat-cuda = ["nat", "nat-candle/cuda"]
 nat-metal = ["nat", "nat-candle/metal"]
 
 [dev-dependencies]
-tokio = { workspace = true }
+# test-util: paused-clock tests for the long protocol deadlines.
+tokio = { workspace = true, features = ["test-util"] }
 # Stub JSON-RPC server for http_chain_* tests, mirroring the
 # pool-coordinator pattern (axum is dev-only for training-worker).
 axum = "0.7"
