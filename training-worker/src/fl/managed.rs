@@ -151,7 +151,7 @@ impl ManagedConfig {
         if c.v != MANAGED_CONFIG_VERSION {
             return Err(ManagedConfigError::Version(c.v));
         }
-        let _ = check_url;
+        check_url(&c.coordinator_url)?;
         let paths: [(&'static str, &Path); 5] = [
             ("consentFile", &c.consent_file),
             ("datasetMount", &c.dataset_mount),
@@ -159,7 +159,9 @@ impl ManagedConfig {
             ("eventsFile", &c.events_file),
             ("trainer", &c.trainer),
         ];
-        let _ = check_path;
+        for (field, p) in paths {
+            check_path(field, p)?;
+        }
         // The worker appends to the events file; it must never be the consent file or the
         // trainer, which it only reads.
         for (i, &(field, p)) in paths.iter().enumerate() {
@@ -188,6 +190,9 @@ impl ManagedConfig {
                     ),
                 });
             }
+        }
+        if !(1..=24).contains(&c.max_hours_per_day) {
+            return Err(ManagedConfigError::Hours(c.max_hours_per_day));
         }
         Ok(c)
     }
@@ -314,6 +319,16 @@ impl ManagedWorker {
             anyhow::bail!("declining job {}: {}", job.id, self.unavailable);
         };
         let out = runner.run(&job).await?;
+        self.emit(
+            WorkerEventKind::Trained,
+            Some(hex0x(&out.result.round_id)),
+            &format!(
+                "trained on {} examples in {:.0} s",
+                out.result.examples, out.result.seconds
+            ),
+            Some(job.id.0.as_str()),
+            Some(hex0x(&out.artifact_sha256)),
+        );
         // Upload first: a result whose artifact the coordinator does not hold cannot be
         // aggregated, so submitting it would only waste the lease.
         self.uploader

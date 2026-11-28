@@ -250,6 +250,14 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
 pub fn verify(manifest_bytes: &[u8], rows: &[u8]) -> Result<VerifiedVersion, String> {
     let m = parse_manifest(manifest_bytes)?;
     let content = sha256(rows);
+    if super::hex0x(&content) != m.content_hash {
+        return Err(format!(
+            "the rows do not match the manifest's contentHash (rows hash to {}, the manifest \
+             names {})",
+            super::hex0x(&content),
+            m.content_hash
+        ));
+    }
     let text = std::str::from_utf8(rows).map_err(|_| "the rows are not UTF-8".to_string())?;
     let mut n: u64 = 0;
     for (i, line) in text.split_terminator('\n').enumerate() {

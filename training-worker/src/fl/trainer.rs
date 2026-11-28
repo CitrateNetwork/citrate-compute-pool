@@ -155,7 +155,7 @@ impl LoraTrainer for CommandTrainer {
         for (name, _) in std::env::vars_os() {
             if name
                 .to_str()
-                .is_some_and(|n| n.starts_with(WORKER_ENV_PREFIX))
+                .is_some_and(|n| n.starts_with(WORKER_ENV_PREFIX) || n == MANAGED_CONFIG_ENV)
             {
                 cmd.env_remove(&name);
             }

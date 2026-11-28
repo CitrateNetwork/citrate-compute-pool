@@ -440,7 +440,7 @@ impl CoordinatorClient {
                     // Run the job while heartbeating its lease. The first tick
                     // of `interval` fires immediately; skip it, the lease is
                     // fresh.
-                    let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+                    let (cancel, cancelled) = tokio::sync::watch::channel(false);
                     let work = run_off_the_async_threads(run(job), cancelled);
                     tokio::pin!(work);
                     let mut beat = tokio::time::interval(self.heartbeat_every);
@@ -452,6 +452,13 @@ impl CoordinatorClient {
                                 if let Err(e) = self.heartbeat(&id).await {
                                     tracing::warn!(job = %id, error = %e, "heartbeat failed; will retry");
                                 }
+                            }
+                            _ = stopped(&mut stop) => {
+                                let _ = cancel.send(true);
+                                if tokio::time::timeout(STOP_GRACE, &mut work).await.is_err() {
+                                    tracing::warn!(job = %id, "the job did not stop within the grace period");
+                                }
+                                break None;
                             }
                         }
                     };

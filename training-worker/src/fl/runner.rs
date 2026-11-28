@@ -267,7 +267,11 @@ fn check_mount(mount: &Path, round_class: Option<&str>) -> Result<CheckedDataset
              and nothing else; it holds {names:?}"
         )));
     };
-    let _ = (dataset_class, round_class);
+    if dataset_class != round_class {
+        return Err(LoraRunError::Dataset(format!(
+            "the dataset's data class is {dataset_class:?}, the round trains on {round_class:?}"
+        )));
+    }
     Ok(checked)
 }
 
