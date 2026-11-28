@@ -47,6 +47,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use citrate_training_worker::fl::manifest_v1::valid_data_class;
 use citrate_training_worker::fl::round::LoraDeltaPayload;
 use citrate_training_worker::fl::{hex0x, keccak, sha256, B32};
 use citrate_training_worker::wallet::Wallet;
@@ -157,12 +158,6 @@ fn valid_title(t: &str) -> bool {
     (1..=120).contains(&n) && !t.chars().any(char::is_control) && t.trim() == t
 }
 
-fn valid_data_class(d: &str) -> bool {
-    (1..=64).contains(&d.len())
-        && d.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
 impl Catalog {
     /// Join the round file with the `lora_delta` jobs in `state`. Refuses
     /// (rather than skips) anything it cannot stand behind, so a bad round file
@@ -181,7 +176,9 @@ impl Catalog {
                 ));
             }
             if !valid_data_class(&m.data_class) {
-                return Err(bad("dataClass must be 1 to 64 of a-z, 0-9 and -"));
+                return Err(bad(
+                    "dataClass must be 1 to 48 of a-z, 0-9 and -, not starting or ending with -",
+                ));
             }
             if !(1..=256).contains(&m.lora_rank) {
                 return Err(bad("loraRank must be 1 to 256"));
@@ -205,6 +202,16 @@ impl Catalog {
                 };
                 if p.round_id != id || p.validate().is_err() {
                     continue;
+                }
+                // The catalogue signs the round file's class, and a managed worker enforces the
+                // leased job's class: the two must be the same class, stated by every job. A
+                // classless job (as `citrate-fl-round jobs` wrote before `--data-class`) is
+                // declined by managed workers, so it cannot back a catalogue round.
+                if p.data_class.as_deref() != Some(m.data_class.as_str()) {
+                    return Err(bad(
+                        "a lora_delta job's data_class is missing or differs from the round \
+                         file's dataClass",
+                    ));
                 }
                 match &found {
                     None => found = Some((p, rec.spec.lease_secs)),
@@ -527,15 +534,63 @@ struct CatalogApp {
     /// Bundle verdicts by round, valid while the bundle file's stamp is
     /// unchanged, so a GET flood re-reads nothing and logs a bad bundle once.
     verdicts: Mutex<BTreeMap<B32, (Stamp, Verdict)>>,
-    /// Verified adapters by SHA-256, at most [`ADAPTER_CACHE_BYTES`].
-    adapters: Mutex<Vec<(B32, Bytes)>>,
+    /// One bundle verification at a time, across all rounds, so a burst of
+    /// cold requests reads and hashes each bundle generation once rather than
+    /// once per request.
+    verify_load: tokio::sync::Mutex<()>,
+    /// Bundle reads-and-verifies done (cache fills), for the coalescing tests.
+    verifications: std::sync::atomic::AtomicU64,
+    /// Verified adapters, at most [`ADAPTER_CACHE_BYTES`]: SHA-256, the file
+    /// they were read from and that file's stamp at the read.
+    adapters: Mutex<Vec<CachedAdapter>>,
     /// One cold adapter read at a time, so concurrent first requests do not
     /// each hold a copy of the file.
     adapter_load: tokio::sync::Mutex<()>,
 }
 
-/// A file's length and modification time.
-type Stamp = (u64, Option<std::time::SystemTime>);
+struct CachedAdapter {
+    sha: B32,
+    path: PathBuf,
+    stamp: Stamp,
+    bytes: Bytes,
+}
+
+/// A file's generation: length, modification time and, on unix, device,
+/// inode and change time. An atomic replace gets a new inode and any in-place
+/// write moves the change time, which no caller can set back, so a replaced
+/// file never matches its old stamp even with its size and mtime preserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    file: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let file = (0, 0, 0, 0);
+        Self {
+            len: m.len(),
+            modified: m.modified().ok(),
+            file,
+        }
+    }
+}
+
+/// The current stamp of `path`; `Ok(None)` when it does not exist.
+fn stamp_of(path: &Path) -> std::io::Result<Option<Stamp>> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(Some(Stamp::of(&m))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 /// A bundle's verification result.
 type Verdict = Result<Published, String>;
 
@@ -578,8 +633,61 @@ fn entry_of<'a>(app: &'a CatalogApp, id: &str) -> Result<(B32, &'a RoundCatalogE
     Ok((key, e))
 }
 
+/// What a bundle lookup found without verifying anything.
+enum Lookup {
+    Done(Result<Option<Published>, String>),
+    /// The bundle exists and has no verdict for its current stamp.
+    Cold,
+}
+
+/// Stat the bundle and answer from the verdict cache; with `verify`, compute
+/// (and cache) the verdict on a miss instead of answering [`Lookup::Cold`].
+fn lookup_published(
+    app: &CatalogApp,
+    rounds: &Path,
+    key: B32,
+    e: &RoundCatalogEntry,
+    verify: bool,
+) -> Lookup {
+    let path = round_dir(rounds, &key).join("bundle.json");
+    let stamp = match stamp_of(&path) {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            app.verdicts.lock().remove(&key);
+            return Lookup::Done(Ok(None));
+        }
+        Err(err) => return Lookup::Done(Err(format!("bundle unreadable: {err}"))),
+    };
+    if let Some((s, v)) = app.verdicts.lock().get(&key) {
+        if *s == stamp {
+            return Lookup::Done(v.clone().map(Some));
+        }
+    }
+    if !verify {
+        return Lookup::Cold;
+    }
+    // The stamp is taken before the read: a change during the read leaves a
+    // stamp that no longer matches, so the next request verifies again.
+    app.verifications
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let v = match load_published(rounds, e) {
+        Ok(None) => return Lookup::Done(Ok(None)),
+        Ok(Some(p)) => Ok(p),
+        Err(err) => {
+            tracing::warn!(round = %e.round_id, error = %err, "published bundle does not verify");
+            Err(err)
+        }
+    };
+    app.verdicts.lock().insert(key, (stamp, v.clone()));
+    Lookup::Done(v.map(Some))
+}
+
 /// The verified publication of `e`, from the verdict cache while the bundle
 /// file is unchanged. `Ok(None)`: not published (or no rounds directory).
+///
+/// A cache miss waits for [`CatalogApp::verify_load`] and looks again before
+/// verifying, so concurrent first requests for a bundle generation verify it
+/// once, and at most one bundle is read and hashed at a time.
 async fn published_off_runtime(
     app: &Shared,
     key: B32,
@@ -588,54 +696,51 @@ async fn published_off_runtime(
     let Some(rounds) = app.rounds.clone() else {
         return Ok(None);
     };
-    let (app, e) = (Arc::clone(app), e.clone());
-    tokio::task::spawn_blocking(move || {
-        let path = round_dir(&rounds, &key).join("bundle.json");
-        let stamp: Stamp = match std::fs::metadata(&path) {
-            Ok(m) => (m.len(), m.modified().ok()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                app.verdicts.lock().remove(&key);
-                return Ok(None);
-            }
-            Err(err) => return Err(format!("bundle unreadable: {err}")),
-        };
-        if let Some((s, v)) = app.verdicts.lock().get(&key) {
-            if *s == stamp {
-                return v.clone().map(Some);
-            }
-        }
-        let v = match load_published(&rounds, &e) {
-            Ok(None) => return Ok(None),
-            Ok(Some(p)) => Ok(p),
-            Err(err) => {
-                tracing::warn!(round = %e.round_id, error = %err, "published bundle does not verify");
-                Err(err)
-            }
-        };
-        app.verdicts.lock().insert(key, (stamp, v.clone()));
-        v.map(Some)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let run = |verify: bool| {
+        let (app, e, rounds) = (Arc::clone(app), e.clone(), rounds.clone());
+        tokio::task::spawn_blocking(move || lookup_published(&app, &rounds, key, &e, verify))
+    };
+    match run(false).await.map_err(|e| e.to_string())? {
+        Lookup::Done(v) => return v,
+        Lookup::Cold => {}
+    }
+    let _one = app.verify_load.lock().await;
+    match run(true).await.map_err(|e| e.to_string())? {
+        Lookup::Done(v) => v,
+        Lookup::Cold => Err("bundle verification did not run".into()),
+    }
 }
 
-fn cached_adapter(app: &CatalogApp, sha: &B32) -> Option<Bytes> {
-    app.adapters
+/// Cached bytes for `sha`, only when they were read from `path` and `path` is
+/// still that same file generation. `Err`: the file is gone or unreadable now,
+/// so a published round never answers 200 for an adapter it no longer has.
+fn cached_adapter(app: &CatalogApp, sha: &B32, path: &Path) -> std::io::Result<Option<Bytes>> {
+    let Some(now) = stamp_of(path)? else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the merged adapter is gone",
+        ));
+    };
+    Ok(app
+        .adapters
         .lock()
         .iter()
-        .find(|(k, _)| k == sha)
-        .map(|(_, b)| b.clone())
+        .find(|c| c.sha == *sha && c.path == path && c.stamp == now)
+        .map(|c| c.bytes.clone()))
 }
 
-fn cache_adapter(app: &CatalogApp, sha: B32, b: &Bytes) {
-    if b.len() > ADAPTER_CACHE_BYTES {
+fn cache_adapter(app: &CatalogApp, entry: CachedAdapter) {
+    if entry.bytes.len() > ADAPTER_CACHE_BYTES {
         return;
     }
     let mut cache = app.adapters.lock();
-    while cache.iter().map(|(_, x)| x.len()).sum::<usize>() + b.len() > ADAPTER_CACHE_BYTES {
+    cache.retain(|c| c.path != entry.path);
+    while cache.iter().map(|c| c.bytes.len()).sum::<usize>() + entry.bytes.len()
+        > ADAPTER_CACHE_BYTES
+    {
         cache.remove(0);
     }
-    cache.push((sha, b.clone()));
+    cache.push(entry);
 }
 
 async fn list(AxumState(app): AxumState<Shared>) -> Response {
@@ -682,31 +787,43 @@ async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>
         // Logged once, when the verdict was computed.
         Err(_) => return err(StatusCode::CONFLICT, "the published round does not verify"),
     };
-    // Keyed by content: a re-published round with a new adapter never meets
-    // the old bytes.
+    // Keyed by content, file and file generation: a re-published round with
+    // a new adapter never meets the old bytes, and a deleted or replaced file
+    // is never answered from the cache.
     let want = p.adapter_sha256;
-    let bytes = match cached_adapter(&app, &want) {
-        Some(b) => b,
-        None => {
+    let unreadable = |e: std::io::Error| {
+        tracing::warn!(round = %entry.round_id, error = %e, "merged adapter unreadable");
+        err(
+            StatusCode::CONFLICT,
+            "the published round has no readable adapter",
+        )
+    };
+    let bytes = match cached_adapter(&app, &want, &p.adapter_path) {
+        Err(e) => return unreadable(e),
+        Ok(Some(b)) => b,
+        Ok(None) => {
             let _one = app.adapter_load.lock().await;
-            match cached_adapter(&app, &want) {
-                Some(b) => b,
-                None => {
+            match cached_adapter(&app, &want, &p.adapter_path) {
+                Err(e) => return unreadable(e),
+                Ok(Some(b)) => b,
+                Ok(None) => {
                     let path = p.adapter_path.clone();
-                    let read =
-                        tokio::task::spawn_blocking(move || read_capped(&path, MAX_ADAPTER_BYTES))
-                            .await
-                            .map_err(|e| std::io::Error::other(e.to_string()))
-                            .and_then(|r| r);
-                    let raw = match read {
+                    let read = tokio::task::spawn_blocking(move || {
+                        // Stamp before the read, as for the bundle.
+                        let stamp = stamp_of(&path)?.ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "the merged adapter is gone",
+                            )
+                        })?;
+                        Ok::<_, std::io::Error>((stamp, read_capped(&path, MAX_ADAPTER_BYTES)?))
+                    })
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .and_then(|r| r);
+                    let (stamp, raw) = match read {
                         Ok(b) => b,
-                        Err(e) => {
-                            tracing::warn!(round = %entry.round_id, error = %e, "merged adapter unreadable");
-                            return err(
-                                StatusCode::CONFLICT,
-                                "the published round has no readable adapter",
-                            );
-                        }
+                        Err(e) => return unreadable(e),
                     };
                     if sha256(&raw) != want {
                         tracing::warn!(round = %entry.round_id, "merged adapter does not hash to the bundle");
@@ -716,7 +833,15 @@ async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>
                         );
                     }
                     let b = Bytes::from(raw);
-                    cache_adapter(&app, want, &b);
+                    cache_adapter(
+                        &app,
+                        CachedAdapter {
+                            sha: want,
+                            path: p.adapter_path.clone(),
+                            stamp,
+                            bytes: b.clone(),
+                        },
+                    );
                     b
                 }
             }
@@ -739,6 +864,25 @@ async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>
     r
 }
 
+fn new_app(
+    coord: Arc<Coordinator>,
+    catalog: Arc<Catalog>,
+    signer: Arc<OperatorSigner>,
+    rounds: Option<PathBuf>,
+) -> Shared {
+    Arc::new(CatalogApp {
+        coord,
+        catalog,
+        signer,
+        rounds,
+        verdicts: Mutex::new(BTreeMap::new()),
+        verify_load: tokio::sync::Mutex::new(()),
+        verifications: std::sync::atomic::AtomicU64::new(0),
+        adapters: Mutex::new(Vec::new()),
+        adapter_load: tokio::sync::Mutex::new(()),
+    })
+}
+
 /// The catalogue routes, to be merged into the coordinator's router. The
 /// adapter route exists only when `rounds` (the published rounds directory) is
 /// configured.
@@ -749,15 +893,7 @@ pub fn catalog_router(
     rounds: Option<PathBuf>,
 ) -> Router {
     let with_adapter = rounds.is_some();
-    let app = Arc::new(CatalogApp {
-        coord,
-        catalog,
-        signer,
-        rounds,
-        verdicts: Mutex::new(BTreeMap::new()),
-        adapters: Mutex::new(Vec::new()),
-        adapter_load: tokio::sync::Mutex::new(()),
-    });
+    let app = new_app(coord, catalog, signer, rounds);
     let mut r = Router::new()
         .route("/v1/rounds", get(list))
         .route("/v1/rounds/:id", get(detail));

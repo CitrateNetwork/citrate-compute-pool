@@ -26,7 +26,10 @@ fn lora_job(id: &str, cfg: &RoundConfig, ordinal: u64, lease_secs: u64) -> JobSp
     JobSpec::new(
         id,
         Capability::Federated,
-        serde_json::to_value(LoraDeltaPayload::new(cfg.clone(), ordinal)).expect("payload"),
+        serde_json::to_value(
+            LoraDeltaPayload::new(cfg.clone(), ordinal).with_data_class("hermes-conversations"),
+        )
+        .expect("payload"),
     )
     .with_lease_secs(lease_secs)
 }
@@ -132,6 +135,136 @@ fn jobs_of_one_round_must_agree() {
     assert_eq!(other.round_id(7), cfg.round_id(7), "same round key, other config");
     s.add_job(lora_job("fl-other-config", &other, 7, 6 * 3600));
     assert!(refused(&[meta(&cfg, 7)], &s).contains("different round configs"));
+}
+
+#[test]
+fn the_jobs_must_state_the_round_files_data_class() {
+    let cfg = config(0x22);
+    let job = |id: &str, class: Option<&str>| {
+        let mut p = LoraDeltaPayload::new(cfg.clone(), 7);
+        if let Some(c) = class {
+            p = p.with_data_class(c);
+        }
+        JobSpec::new(
+            id,
+            Capability::Federated,
+            serde_json::to_value(p).expect("payload"),
+        )
+        .with_lease_secs(6 * 3600)
+    };
+    // A classless job (the generator before --data-class): managed workers
+    // decline it, so it cannot back a catalogue round.
+    let mut s = State::default();
+    s.add_job(job("fl-0", None));
+    let msg = refused(&[meta(&cfg, 7)], &s);
+    assert!(msg.contains("data_class is missing or differs"), "{msg}");
+    // A job of another class under the same round id.
+    let mut s = State::default();
+    s.add_job(job("fl-0", Some("hermes-conversations")));
+    s.add_job(job("fl-1", Some("site-pages")));
+    let msg = refused(&[meta(&cfg, 7)], &s);
+    assert!(msg.contains("data_class is missing or differs"), "{msg}");
+    // Every job stating the round file's class.
+    let mut s = State::default();
+    s.add_job(job("fl-0", Some("hermes-conversations")));
+    s.add_job(job("fl-1", Some("hermes-conversations")));
+    assert!(Catalog::build(&[meta(&cfg, 7)], &s).is_ok());
+}
+
+#[test]
+fn the_data_class_rule_is_the_workers() {
+    let (s, cfg) = state();
+    for bad in ["-hermes", "hermes-", &"a".repeat(49)] {
+        let mut m = meta(&cfg, 7);
+        m.data_class = bad.to_string();
+        assert!(refused(&[m], &s).contains("dataClass"), "{bad}");
+    }
+}
+
+fn cold_app(name: &str) -> (Shared, B32, RoundCatalogEntry, PathBuf) {
+    let (s, cfg) = state();
+    let dir = std::env::temp_dir().join(format!("citrate-cat-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let store = crate::store::Store::new(dir.join("state.json"));
+    store.save(&s).expect("save");
+    let coord = Arc::new(
+        Coordinator::open_with(store, crate::state::Policy::default()).expect("coordinator"),
+    );
+    let catalog = Arc::new(Catalog::build(&[meta(&cfg, 7)], &s).expect("catalogue"));
+    let w = Wallet::from_hex(&format!("{:064x}", 0x7001)).expect("wallet");
+    let addr = w.address();
+    let signer = Arc::new(OperatorSigner::new(w, addr).expect("signer"));
+    let rounds = dir.join("rounds");
+    let key = cfg.round_id(7);
+    std::fs::create_dir_all(round_dir(&rounds, &key)).expect("round dir");
+    let entry = catalog.get(&key).expect("entry").clone();
+    let app = new_app(coord, catalog, signer, Some(rounds.clone()));
+    (app, key, entry, round_dir(&rounds, &key).join("bundle.json"))
+}
+
+fn verifications(app: &Shared) -> u64 {
+    app.verifications.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A burst of cold requests reads and verifies one bundle generation once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cold_requests_verify_a_bundle_once() {
+    let (app, key, entry, bundle) = cold_app("coalesce");
+    std::fs::write(&bundle, b"{\"not\": \"a bundle\"}").expect("write");
+    let calls: Vec<_> = (0..32)
+        .map(|_| {
+            let (app, entry) = (Arc::clone(&app), entry.clone());
+            tokio::spawn(async move { published_off_runtime(&app, key, &entry).await })
+        })
+        .collect();
+    for c in calls {
+        assert!(c.await.expect("join").is_err(), "a bad bundle never verifies");
+    }
+    assert_eq!(verifications(&app), 1);
+    // Cached while unchanged; judged again once replaced.
+    assert!(published_off_runtime(&app, key, &entry).await.is_err());
+    assert_eq!(verifications(&app), 1);
+    std::fs::write(&bundle, b"{\"still\": \"not a bundle\"}").expect("write");
+    assert!(published_off_runtime(&app, key, &entry).await.is_err());
+    assert_eq!(verifications(&app), 2);
+}
+
+/// Same size, same mtime, different bytes: the stamp still changes (inode on
+/// an atomic replace, change time on an in-place write).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_same_size_replacement_with_the_old_mtime_is_judged_again() {
+    let (app, key, entry, bundle) = cold_app("stamp");
+    std::fs::write(&bundle, b"{\"a\": 1}").expect("write");
+    let mtime = std::fs::metadata(&bundle)
+        .and_then(|m| m.modified())
+        .expect("mtime");
+    assert!(published_off_runtime(&app, key, &entry).await.is_err());
+    assert_eq!(verifications(&app), 1);
+
+    // Atomic replace: write beside it, keep the old mtime, rename over it.
+    let tmp = bundle.with_extension("tmp");
+    std::fs::write(&tmp, b"{\"b\": 2}").expect("write");
+    std::fs::File::options()
+        .write(true)
+        .open(&tmp)
+        .and_then(|f| f.set_modified(mtime))
+        .expect("set mtime");
+    std::fs::rename(&tmp, &bundle).expect("rename");
+    assert!(published_off_runtime(&app, key, &entry).await.is_err());
+    assert_eq!(verifications(&app), 2);
+
+    // In-place rewrite of the same size, mtime set back.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&bundle, b"{\"c\": 3}").expect("write");
+    std::fs::File::options()
+        .write(true)
+        .open(&bundle)
+        .and_then(|f| f.set_modified(mtime))
+        .expect("set mtime");
+    assert!(published_off_runtime(&app, key, &entry).await.is_err());
+    assert_eq!(verifications(&app), 3);
 }
 
 type Edit = Box<dyn Fn(&mut RoundMeta)>;

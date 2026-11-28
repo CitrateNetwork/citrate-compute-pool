@@ -73,7 +73,10 @@ fn config(cluster: u8) -> RoundConfig {
 const ORDINAL: u64 = 3;
 
 fn lora_jobs(prefix: &str, cfg: &RoundConfig) -> Vec<JobSpec> {
-    let payload = serde_json::to_value(LoraDeltaPayload::new(cfg.clone(), ORDINAL)).expect("p");
+    let payload = serde_json::to_value(
+        LoraDeltaPayload::new(cfg.clone(), ORDINAL).with_data_class("hermes-conversations"),
+    )
+    .expect("p");
     (0..3)
         .map(|i| {
             JobSpec::new(
@@ -679,6 +682,87 @@ async fn a_replaced_bundle_is_judged_again() {
     assert_eq!(status(app.clone(), uri.clone()).await, StatusCode::OK);
     std::fs::remove_file(dir.join("bundle.json")).expect("rm");
     assert_eq!(status(app, uri).await, StatusCode::NOT_FOUND);
+}
+
+/// A verified bundle replaced by a refused one of the same size with its old
+/// mtime is judged again, through one router (one cache).
+#[tokio::test]
+async fn a_same_size_bundle_replacement_is_not_masked_by_the_cache() {
+    let e = env("same-size", |_| {});
+    let good = publish(&e, &e.cfg, b"adapter");
+    let dir = round_dir(&e.rounds(), &e.cfg.round_id(ORDINAL));
+    let path = dir.join("bundle.json");
+    let uri = format!("/v1/rounds/{}/adapter", e.id());
+    let app = e.app();
+    let status = |uri: String| {
+        let app = app.clone();
+        async move { app.oneshot(get(&uri)).await.expect("adapter").status() }
+    };
+    assert_eq!(status(uri.clone()).await, StatusCode::OK);
+    let before = std::fs::read(&path).expect("read");
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .expect("mtime");
+    let mut bad = good.clone();
+    bad.record_digest = [0xee; 32];
+    let bad_bytes = serde_json::to_vec_pretty(&bad).expect("b");
+    assert_eq!(bad_bytes.len(), before.len(), "same size");
+    let tmp = dir.join("bundle.json.tmp");
+    std::fs::write(&tmp, &bad_bytes).expect("w");
+    std::fs::File::options()
+        .write(true)
+        .open(&tmp)
+        .and_then(|f| f.set_modified(mtime))
+        .expect("set mtime");
+    std::fs::rename(&tmp, &path).expect("rename");
+    assert_eq!(status(uri).await, StatusCode::CONFLICT);
+}
+
+/// The adapter cache never answers past the file: a deleted adapter is 409,
+/// a replaced one is re-read (and refused when it no longer hashes to the
+/// bundle), and another round with the same digest is served only from its
+/// own file. One router across every step.
+#[tokio::test]
+async fn the_adapter_cache_follows_the_published_file() {
+    let e = env("adapter-cache", |_| {});
+    let adapter = b"the merged adapter bytes".to_vec();
+    let b = publish(&e, &e.cfg, &adapter);
+    let dir = round_dir(&e.rounds(), &e.cfg.round_id(ORDINAL));
+    let file = dir.join(format!("merged-{}.gguf", hex::encode(b.adapter_sha256)));
+    let uri = format!("/v1/rounds/{}/adapter", e.id());
+    let app = e.app();
+    let fetch = |uri: String| {
+        let app = app.clone();
+        async move { app.oneshot(get(&uri)).await.expect("adapter") }
+    };
+    for _ in 0..2 {
+        let r = fetch(uri.clone()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(body_bytes(r).await, adapter);
+    }
+    std::fs::remove_file(&file).expect("rm");
+    assert_eq!(fetch(uri.clone()).await.status(), StatusCode::CONFLICT);
+    std::fs::write(&file, &adapter).expect("restore");
+    assert_eq!(fetch(uri.clone()).await.status(), StatusCode::OK);
+    let mut swapped = adapter.clone();
+    swapped[0] ^= 1;
+    std::fs::write(&file, &swapped).expect("swap");
+    assert_eq!(fetch(uri.clone()).await.status(), StatusCode::CONFLICT);
+    std::fs::write(&file, &adapter).expect("restore");
+    assert_eq!(fetch(uri).await.status(), StatusCode::OK);
+
+    // Round B publishes the same adapter digest but its file is missing: the
+    // bytes cached for round A do not answer for it.
+    let theirs = publish(&e, &e.other, &adapter);
+    assert_eq!(theirs.adapter_sha256, b.adapter_sha256);
+    let other_dir = round_dir(&e.rounds(), &e.other.round_id(ORDINAL));
+    std::fs::remove_file(other_dir.join(format!(
+        "merged-{}.gguf",
+        hex::encode(theirs.adapter_sha256)
+    )))
+    .expect("rm");
+    let other_uri = format!("/v1/rounds/{}/adapter", hex0x(&e.other.round_id(ORDINAL)));
+    assert_eq!(fetch(other_uri).await.status(), StatusCode::CONFLICT);
 }
 
 /// Characterization: merging the catalogue changes none of the existing

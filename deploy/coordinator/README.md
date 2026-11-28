@@ -185,7 +185,16 @@ byte order at every depth, no whitespace, integers only. `v` is 27 or 28.
 config does not carry. Everything else in an entry (base model, start
 adapter, minimum participants, lease hours, FRL cluster id, ordinal, config
 hash) is read from the `lora_delta` jobs loaded from `jobs.json`, so add the
-round's jobs (`citrate-fl-round jobs`) first:
+round's jobs first, with the same data class as the round file entry:
+
+```sh
+citrate-fl-round jobs --config round.json --ordinal N --data-class hermes-conversations
+```
+
+A managed worker enforces the leased job's class and declines a job with
+none, so every job of a catalogue round must state the class the catalogue
+signs. Jobs written without `--data-class` still serve operator-mode workers
+on a coordinator without a round file.
 
 ```json
 [
@@ -205,8 +214,10 @@ round's jobs (`citrate-fl-round jobs`) first:
 `kind` is `group`, `cooperative` or `open`; only a `group` round carries a
 `groupHash`. The coordinator refuses to start if an entry names a round with
 no valid job in the state, if that round's jobs disagree on config or
-`lease_secs`, or if a field is out of bounds (title 1 to 120 characters,
-`dataClass` of `a-z 0-9 -`, `loraRank` 1 to 256, `opensAt` before `closesAt`).
+`lease_secs`, if any of them states no `data_class` or one other than the
+entry's `dataClass`, or if a field is out of bounds (title 1 to 120
+characters, `dataClass` 1 to 48 of `a-z 0-9 -` with no `-` at either end, the
+worker's rule, `loraRank` 1 to 256, `opensAt` before `closesAt`).
 
 **The operator key** signs every answer. All three are required with the round
 file; there is no unsigned catalogue and no raw-key fallback:
@@ -239,6 +250,13 @@ roots and record digest follow from its leaves, and
 `merged-<adapter_sha256>.gguf` hashes to the bundle's `adapter_sha256`; otherwise
 409. Whether `FederatedRoundLedger` accepted the round on chain is checked by
 the consumer, which reads FRL itself; the coordinator does not claim it.
+
+Verdicts and adapter bytes are cached per file generation (size, mtime, inode,
+change time), so a replaced, edited or deleted `bundle.json` or merged adapter
+is judged again on the next request, and the cache never answers for a file
+that is gone. One bundle is read and verified at a time, whatever the request
+rate. Publish a new bundle by writing it beside the old one and renaming it
+over, so no reader sees a half-written file.
 
 **Rollback:** unset `CITRATE_COORDINATOR_FL_ROUNDS` and restart. The routes then
 do not exist; every other route is unchanged.
