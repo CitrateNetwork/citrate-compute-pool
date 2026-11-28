@@ -1,0 +1,28 @@
+[package]
+name = "citrate-lora-trainer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The device LoRA trainer for federated rounds (L8-WP23): the CITRATE_LORA_* contract, the GGUF adapter format and the capability probe."
+
+# ADR: .agentile/adrs/ADR-L8-WP23-lora-trainer.md
+#
+# The trainer runs on a member's machine under the `fl-trainer` sandbox with no
+# network. Its dependency list is held to an allowlist by the test
+# `trainer_links_no_network_crate` (src/contract_tests.rs): adding a crate here
+# means adding it there, with a reason.
+
+[lib]
+name = "citrate_lora_trainer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "citrate-lora-trainer"
+path = "src/main.rs"
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

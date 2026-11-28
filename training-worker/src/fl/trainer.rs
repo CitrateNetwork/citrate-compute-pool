@@ -19,6 +19,10 @@
 //! | `CITRATE_LORA_OUT` | where the trained adapter must be written |
 //! | `CITRATE_LORA_ROUND_ID` | the round, `0x` hex (a seed source) |
 //!
+//! Every path is passed absolute, resolved against the worker's working directory: the
+//! operator-mode store defaults to the relative `./fl`, and the bundled trainer
+//! (`citrate-lora-trainer`) refuses a relative path.
+//!
 //! No `CITRATE_TRAINING_*` variable (the worker key, its keystore passphrase or path) reaches the
 //! program, nor `CITRATE_FL_MANAGED_CONFIG` (which names the consent and events files). The program must write a GGUF LoRA adapter with the same tensors as the start
 //! adapter to `CITRATE_LORA_OUT` and exit 0 within the timeout.
@@ -140,16 +144,22 @@ impl LoraTrainer for CommandTrainer {
             std::fs::remove_file(&req.out)?;
         }
         let mut cmd = tokio::process::Command::new(&self.program);
-        cmd.env("CITRATE_LORA_BASE_MODEL", &req.base_model)
-            .env("CITRATE_LORA_START_ADAPTER", &req.start_adapter)
-            .env("CITRATE_LORA_DATASET", &req.dataset)
-            .env("CITRATE_LORA_DATASET_FORMAT", &req.dataset_format)
-            .env("CITRATE_LORA_OUT", &req.out)
-            .env("CITRATE_LORA_ROUND_ID", &req.round_id_hex)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+        cmd.env(
+            "CITRATE_LORA_BASE_MODEL",
+            std::path::absolute(&req.base_model)?,
+        )
+        .env(
+            "CITRATE_LORA_START_ADAPTER",
+            std::path::absolute(&req.start_adapter)?,
+        )
+        .env("CITRATE_LORA_DATASET", std::path::absolute(&req.dataset)?)
+        .env("CITRATE_LORA_DATASET_FORMAT", &req.dataset_format)
+        .env("CITRATE_LORA_OUT", std::path::absolute(&req.out)?)
+        .env("CITRATE_LORA_ROUND_ID", &req.round_id_hex)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
         // The trainer never sees the worker's key material, nor where it lives: every
         // `CITRATE_TRAINING_*` variable (key, keystore passphrase, keystore path, ...) is withheld.
         for (name, _) in std::env::vars_os() {
@@ -243,6 +253,35 @@ mod tests {
             )
         );
         assert!(t.id().starts_with("t.sh@sha256:"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn relative_store_paths_reach_the_trainer_absolute() {
+        // Operator mode defaults the store to `./fl`, so the runner's paths can be relative.
+        let dir = tmp("rel");
+        let p = script(
+            &dir,
+            "t.sh",
+            "printf '%s|%s|%s' \"$CITRATE_LORA_BASE_MODEL\" \"$CITRATE_LORA_START_ADAPTER\" \
+             \"$CITRATE_LORA_DATASET\" > \"$CITRATE_LORA_OUT\"",
+        );
+        let t = CommandTrainer::new(&p, Duration::from_secs(30)).expect("trainer");
+        let mut r = req(&dir);
+        r.base_model = PathBuf::from("fl/models/base.gguf");
+        r.start_adapter = PathBuf::from("./fl/adapters/start.gguf");
+        r.dataset = PathBuf::from("fl/data.jsonl");
+        t.train(&r).await.expect("train");
+        let got = std::fs::read_to_string(&r.out).expect("out");
+        let cwd = std::env::current_dir().expect("cwd");
+        let want = [
+            cwd.join("fl/models/base.gguf"),
+            cwd.join("fl/adapters/start.gguf"),
+            cwd.join("fl/data.jsonl"),
+        ];
+        let got: Vec<PathBuf> = got.split('|').map(PathBuf::from).collect();
+        assert_eq!(got, want);
+        assert!(got.iter().all(|p| p.is_absolute()));
         let _ = std::fs::remove_dir_all(dir);
     }
 
