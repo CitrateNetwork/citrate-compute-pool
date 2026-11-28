@@ -194,7 +194,12 @@ citrate-fl-round jobs --config round.json --ordinal N --data-class hermes-conver
 A managed worker enforces the leased job's class and declines a job with
 none, so every job of a catalogue round must state the class the catalogue
 signs. Jobs written without `--data-class` still serve operator-mode workers
-on a coordinator without a round file.
+on a coordinator without a round file. Upgrading a coordinator whose state
+already holds classless jobs for a round: job ids are deterministic and the
+loader never overwrites a job already in `state.json`, so regenerating
+`jobs.json` alone does not add the class. Remove that round's jobs from the
+state (or start the round at a new ordinal) before enabling its catalogue
+entry, or the boot is refused.
 
 ```json
 [
@@ -252,10 +257,11 @@ roots and record digest follow from its leaves, and
 the consumer, which reads FRL itself; the coordinator does not claim it.
 
 Verdicts and adapter bytes are cached per file generation (size, mtime, inode,
-change time), so a replaced, edited or deleted `bundle.json` or merged adapter
+change time; on Linux, which this unit targets), so a replaced, edited or deleted `bundle.json` or merged adapter
 is judged again on the next request, and the cache never answers for a file
-that is gone. One bundle is read and verified at a time, whatever the request
-rate. Publish a new bundle by writing it beside the old one and renaming it
+that is gone. One bundle is read and verified at a time, and one adapter read
+at a time, whatever the request rate; a client that cancels its request does
+not free the slot before the read ends. Publish a new bundle by writing it beside the old one and renaming it
 over, so no reader sees a half-written file.
 
 **Rollback:** unset `CITRATE_COORDINATOR_FL_ROUNDS` and restart. The routes then

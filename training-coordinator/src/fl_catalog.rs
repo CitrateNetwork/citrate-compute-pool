@@ -537,7 +537,9 @@ struct CatalogApp {
     /// One bundle verification at a time, across all rounds, so a burst of
     /// cold requests reads and hashes each bundle generation once rather than
     /// once per request.
-    verify_load: tokio::sync::Mutex<()>,
+    /// Owned guards move into the blocking task, so a cancelled request
+    /// does not free the slot while its read is still running.
+    verify_load: Arc<tokio::sync::Mutex<()>>,
     /// Bundle reads-and-verifies done (cache fills), for the coalescing tests.
     verifications: std::sync::atomic::AtomicU64,
     /// Verified adapters, at most [`ADAPTER_CACHE_BYTES`]: SHA-256, the file
@@ -545,7 +547,7 @@ struct CatalogApp {
     adapters: Mutex<Vec<CachedAdapter>>,
     /// One cold adapter read at a time, so concurrent first requests do not
     /// each hold a copy of the file.
-    adapter_load: tokio::sync::Mutex<()>,
+    adapter_load: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct CachedAdapter {
@@ -696,37 +698,78 @@ async fn published_off_runtime(
     let Some(rounds) = app.rounds.clone() else {
         return Ok(None);
     };
-    let run = |verify: bool| {
+    // With a guard, verify on a miss; the guard lives as long as the blocking
+    // task, not the request, so cancelling a request never frees the slot
+    // while its read runs.
+    let run = |guard: Option<tokio::sync::OwnedMutexGuard<()>>| {
         let (app, e, rounds) = (Arc::clone(app), e.clone(), rounds.clone());
-        tokio::task::spawn_blocking(move || lookup_published(&app, &rounds, key, &e, verify))
+        tokio::task::spawn_blocking(move || {
+            let held = guard;
+            lookup_published(&app, &rounds, key, &e, held.is_some())
+        })
     };
-    match run(false).await.map_err(|e| e.to_string())? {
+    match run(None).await.map_err(|e| e.to_string())? {
         Lookup::Done(v) => return v,
         Lookup::Cold => {}
     }
-    let _one = app.verify_load.lock().await;
-    match run(true).await.map_err(|e| e.to_string())? {
+    let guard = Arc::clone(&app.verify_load).lock_owned().await;
+    match run(Some(guard)).await.map_err(|e| e.to_string())? {
         Lookup::Done(v) => v,
         Lookup::Cold => Err("bundle verification did not run".into()),
     }
 }
 
-/// Cached bytes for `sha`, only when they were read from `path` and `path` is
-/// still that same file generation. `Err`: the file is gone or unreadable now,
-/// so a published round never answers 200 for an adapter it no longer has.
-fn cached_adapter(app: &CatalogApp, sha: &B32, path: &Path) -> std::io::Result<Option<Bytes>> {
-    let Some(now) = stamp_of(path)? else {
-        return Err(std::io::Error::new(
+/// Why a published adapter is not served.
+enum AdapterMiss {
+    Unreadable(std::io::Error),
+    Mismatch,
+}
+
+/// The verified bytes of the adapter at `path`: from the cache when they were
+/// read from `path` and `path` is still that same file generation, otherwise,
+/// with `read`, read, hashed against `want` and cached. `Ok(None)`: not cached
+/// and `read` is false. A file that is gone or unreadable is a miss, so a
+/// published round never answers 200 for an adapter it no longer has.
+fn load_adapter(
+    app: &CatalogApp,
+    want: &B32,
+    path: &Path,
+    read: bool,
+) -> Result<Option<Bytes>, AdapterMiss> {
+    let gone = || {
+        AdapterMiss::Unreadable(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "the merged adapter is gone",
-        ));
+        ))
     };
-    Ok(app
+    // Stamp before the read, as for the bundle.
+    let stamp = stamp_of(path)
+        .map_err(AdapterMiss::Unreadable)?
+        .ok_or_else(gone)?;
+    let hit = app
         .adapters
         .lock()
         .iter()
-        .find(|c| c.sha == *sha && c.path == path && c.stamp == now)
-        .map(|c| c.bytes.clone()))
+        .find(|c| c.sha == *want && c.path == path && c.stamp == stamp)
+        .map(|c| c.bytes.clone());
+    if hit.is_some() || !read {
+        return Ok(hit);
+    }
+    let raw = read_capped(path, MAX_ADAPTER_BYTES).map_err(AdapterMiss::Unreadable)?;
+    if sha256(&raw) != *want {
+        return Err(AdapterMiss::Mismatch);
+    }
+    let bytes = Bytes::from(raw);
+    cache_adapter(
+        app,
+        CachedAdapter {
+            sha: *want,
+            path: path.to_path_buf(),
+            stamp,
+            bytes: bytes.clone(),
+        },
+    );
+    Ok(Some(bytes))
 }
 
 fn cache_adapter(app: &CatalogApp, entry: CachedAdapter) {
@@ -791,60 +834,48 @@ async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>
     // a new adapter never meets the old bytes, and a deleted or replaced file
     // is never answered from the cache.
     let want = p.adapter_sha256;
-    let unreadable = |e: std::io::Error| {
-        tracing::warn!(round = %entry.round_id, error = %e, "merged adapter unreadable");
-        err(
-            StatusCode::CONFLICT,
-            "the published round has no readable adapter",
-        )
+    // One cold read at a time; the owned guard lives as long as the blocking
+    // read, so a cancelled request does not let another read start beside it.
+    let fetch = |guard: Option<tokio::sync::OwnedMutexGuard<()>>| {
+        let (app, path) = (Arc::clone(&app), p.adapter_path.clone());
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let held = guard;
+                load_adapter(&app, &want, &path, held.is_some())
+            })
+            .await
+            .map_err(|e| AdapterMiss::Unreadable(std::io::Error::other(e.to_string())))
+            .and_then(|r| r)
+        }
     };
-    let bytes = match cached_adapter(&app, &want, &p.adapter_path) {
-        Err(e) => return unreadable(e),
+    let got = match fetch(None).await {
+        Ok(None) => {
+            let guard = Arc::clone(&app.adapter_load).lock_owned().await;
+            fetch(Some(guard)).await
+        }
+        other => other,
+    };
+    let bytes = match got {
         Ok(Some(b)) => b,
         Ok(None) => {
-            let _one = app.adapter_load.lock().await;
-            match cached_adapter(&app, &want, &p.adapter_path) {
-                Err(e) => return unreadable(e),
-                Ok(Some(b)) => b,
-                Ok(None) => {
-                    let path = p.adapter_path.clone();
-                    let read = tokio::task::spawn_blocking(move || {
-                        // Stamp before the read, as for the bundle.
-                        let stamp = stamp_of(&path)?.ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::NotFound,
-                                "the merged adapter is gone",
-                            )
-                        })?;
-                        Ok::<_, std::io::Error>((stamp, read_capped(&path, MAX_ADAPTER_BYTES)?))
-                    })
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-                    .and_then(|r| r);
-                    let (stamp, raw) = match read {
-                        Ok(b) => b,
-                        Err(e) => return unreadable(e),
-                    };
-                    if sha256(&raw) != want {
-                        tracing::warn!(round = %entry.round_id, "merged adapter does not hash to the bundle");
-                        return err(
-                            StatusCode::CONFLICT,
-                            "the merged adapter does not match its bundle",
-                        );
-                    }
-                    let b = Bytes::from(raw);
-                    cache_adapter(
-                        &app,
-                        CachedAdapter {
-                            sha: want,
-                            path: p.adapter_path.clone(),
-                            stamp,
-                            bytes: b.clone(),
-                        },
-                    );
-                    b
-                }
-            }
+            return err(
+                StatusCode::CONFLICT,
+                "the published round has no readable adapter",
+            )
+        }
+        Err(AdapterMiss::Unreadable(e)) => {
+            tracing::warn!(round = %entry.round_id, error = %e, "merged adapter unreadable");
+            return err(
+                StatusCode::CONFLICT,
+                "the published round has no readable adapter",
+            );
+        }
+        Err(AdapterMiss::Mismatch) => {
+            tracing::warn!(round = %entry.round_id, "merged adapter does not hash to the bundle");
+            return err(
+                StatusCode::CONFLICT,
+                "the merged adapter does not match its bundle",
+            );
         }
     };
     let mut r = Response::new(Body::from(bytes));
@@ -876,10 +907,10 @@ fn new_app(
         signer,
         rounds,
         verdicts: Mutex::new(BTreeMap::new()),
-        verify_load: tokio::sync::Mutex::new(()),
+        verify_load: Arc::new(tokio::sync::Mutex::new(())),
         verifications: std::sync::atomic::AtomicU64::new(0),
         adapters: Mutex::new(Vec::new()),
-        adapter_load: tokio::sync::Mutex::new(()),
+        adapter_load: Arc::new(tokio::sync::Mutex::new(())),
     })
 }
 

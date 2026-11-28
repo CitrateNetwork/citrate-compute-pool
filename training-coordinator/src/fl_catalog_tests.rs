@@ -212,12 +212,18 @@ fn verifications(app: &Shared) -> u64 {
 async fn concurrent_cold_requests_verify_a_bundle_once() {
     let (app, key, entry, bundle) = cold_app("coalesce");
     std::fs::write(&bundle, b"{\"not\": \"a bundle\"}").expect("write");
+    // Hold the verification slot until every request has found the cache
+    // cold and is waiting for it, so the burst is really concurrent.
+    let slot = Arc::clone(&app.verify_load).lock_owned().await;
     let calls: Vec<_> = (0..32)
         .map(|_| {
             let (app, entry) = (Arc::clone(&app), entry.clone());
             tokio::spawn(async move { published_off_runtime(&app, key, &entry).await })
         })
         .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(verifications(&app), 0, "nobody verifies without the slot");
+    drop(slot);
     for c in calls {
         assert!(c.await.expect("join").is_err(), "a bad bundle never verifies");
     }
