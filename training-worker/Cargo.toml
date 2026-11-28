@@ -43,6 +43,9 @@ serde_json = { workspace = true }
 sha3 = { workspace = true }
 hex = "0.4"
 
+# L8-WP23: the GGUF LoRA adapter reader and writer, shared with the trainer.
+citrate-lora-trainer = { path = "../lora-trainer" }
+
 # The SHARED Q16.16 boundary kernel — the same crate `nat-types` re-exports, so
 # NAT, the chain and this worker are on one grid BY CONSTRUCTION rather than by
 # three matching reimplementations. Pinned by rev: the grid is a consensus

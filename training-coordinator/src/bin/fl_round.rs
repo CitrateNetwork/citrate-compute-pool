@@ -6,6 +6,7 @@
 //! ```text
 //! citrate-fl-round config-hash  --config round.json [--ordinal N]
 //! citrate-fl-round jobs         --config round.json --ordinal N [--lease-secs S]
+//!                               [--data-class C]
 //! citrate-fl-round init-adapter --base base.gguf --rank R --alpha A
 //!                               --targets attn_q,attn_v --seed S --out start.gguf
 //! citrate-fl-round aggregate    --config round.json --ordinal N --state state.json
@@ -31,6 +32,7 @@ use citrate_training_coordinator::fl_round::{
 use citrate_training_coordinator::job::{Capability, JobSpec};
 use citrate_training_coordinator::store::Store;
 use citrate_training_worker::fl::gguf::{self, Adapter, OutTensor, Value};
+use citrate_training_worker::fl::manifest_v1::valid_data_class;
 use citrate_training_worker::fl::round::{LoraDeltaPayload, RoundConfig};
 use citrate_training_worker::fl::{hex0x, sha256};
 
@@ -210,7 +212,20 @@ async fn main() -> anyhow::Result<()> {
                 .map(|s| s.parse())
                 .transpose()?
                 .unwrap_or(6 * 3600);
-            let payload = serde_json::to_value(LoraDeltaPayload::new(cfg.clone(), ordinal))?;
+            // The dataset class every job states. Managed workers decline a
+            // classless job, and a catalogue round (CITRATE_COORDINATOR_FL_ROUNDS)
+            // refuses the boot unless its jobs state the round file's class.
+            let mut payload = LoraDeltaPayload::new(cfg.clone(), ordinal);
+            if let Some(c) = m.get("data-class") {
+                if !valid_data_class(c) {
+                    bail!(
+                        "--data-class must be 1 to 48 of a-z, 0-9 and -, not starting or \
+                         ending with -"
+                    );
+                }
+                payload = payload.with_data_class(c.clone());
+            }
+            let payload = serde_json::to_value(payload)?;
             let tag = hex::encode(&cfg.round_id(ordinal)[..6]);
             let jobs: Vec<JobSpec> = (0..cfg.roster.len())
                 .map(|i| {

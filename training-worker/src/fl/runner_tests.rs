@@ -110,6 +110,7 @@ fn fixture(tag: &str) -> Fixture {
     let device = DeviceConfig {
         store: dir.join("store"),
         dataset: dir.join("export.jsonl"),
+        dataset_kind: DatasetKind::Export,
         consent_file: Some(dir.join("consent.json")),
     };
     std::fs::create_dir_all(dir.join("store/models")).expect("models");
@@ -315,4 +316,285 @@ async fn an_unreadable_consent_file_is_an_error_not_a_silent_no() {
         Err(LoraRunError::Io(_))
     ));
     let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+// ── Managed mode: one core-exported dataset version in the mount (L8-WP22) ──
+
+fn vector_file(name: &str) -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/fl/manifest-v1")
+            .join(name),
+    )
+    .expect("vector file")
+}
+
+/// The fixture, switched to managed mode with the shared manifest-v1 vector in the mount.
+fn managed_fixture(tag: &str) -> Fixture {
+    let mut f = fixture(tag);
+    let mount = f.dir.join("mount");
+    std::fs::create_dir_all(&mount).expect("mount");
+    std::fs::write(mount.join("manifest.json"), vector_file("manifest.json")).expect("m");
+    std::fs::write(mount.join("rows.jsonl"), vector_file("rows.jsonl")).expect("r");
+    f.device.dataset = mount;
+    f.device.dataset_kind = DatasetKind::Mount;
+    f
+}
+
+fn class_job(cfg: &RoundConfig, class: Option<&str>) -> JobSpec {
+    let mut p = LoraDeltaPayload::new(cfg.clone(), 0);
+    p.data_class = class.map(str::to_string);
+    JobSpec::new(
+        "fl-0-0",
+        Capability::Federated,
+        serde_json::to_value(p).expect("payload"),
+    )
+}
+
+/// Records what the trainer was handed.
+struct SeenTrainer {
+    seen: std::sync::Arc<parking_lot::Mutex<Option<(PathBuf, String)>>>,
+}
+
+#[async_trait::async_trait]
+impl LoraTrainer for SeenTrainer {
+    fn id(&self) -> String {
+        "seen-trainer-test".into()
+    }
+    async fn train(&self, req: &TrainRequest) -> Result<(), TrainError> {
+        *self.seen.lock() = Some((req.dataset.clone(), req.dataset_format.clone()));
+        std::fs::write(&req.out, adapter_bytes(&[0.01f32; 8], &[0.25; 8]))?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_managed_round_trains_on_the_exported_version() {
+    let f = managed_fixture("managed-ok");
+    let seen = std::sync::Arc::new(parking_lot::Mutex::new(None));
+    let t: Option<Box<dyn LoraTrainer>> = Some(Box::new(SeenTrainer { seen: seen.clone() }));
+    let out = runner(&f, t)
+        .run(&class_job(&f.cfg, Some("orchard-notes")))
+        .await
+        .expect("run");
+    let rows = vector_file("rows.jsonl");
+    assert_eq!(out.result.dataset_sha256, sha256(&rows));
+    assert_eq!(out.result.examples, 3);
+    let (path, format) = seen.lock().clone().expect("trained");
+    assert_eq!(path, f.device.dataset.join("rows.jsonl"));
+    assert_eq!(format, "citrate.dataset.manifest.v1");
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+#[tokio::test]
+async fn manifest_v1_hash_checked_before_training() {
+    let f = managed_fixture("managed-hash");
+    let mut rows = vector_file("rows.jsonl");
+    rows[30] ^= 0x01;
+    std::fs::write(f.device.dataset.join("rows.jsonl"), rows).expect("swap");
+    match runner(&f, step(0.5))
+        .run(&class_job(&f.cfg, Some("orchard-notes")))
+        .await
+    {
+        Err(LoraRunError::Dataset(e)) => assert!(e.contains("contentHash"), "{e}"),
+        other => panic!("expected a contentHash refusal, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+#[tokio::test]
+async fn data_class_must_match_round() {
+    let f = managed_fixture("managed-class");
+    // Another class.
+    match runner(&f, step(0.5))
+        .run(&class_job(&f.cfg, Some("support-tickets")))
+        .await
+    {
+        Err(LoraRunError::Dataset(e)) => {
+            assert!(e.contains("\"orchard-notes\"") && e.contains("\"support-tickets\""), "{e}")
+        }
+        other => panic!("expected a data class refusal, got {other:?}"),
+    }
+    // No class named: nothing can match.
+    match runner(&f, step(0.5)).run(&class_job(&f.cfg, None)).await {
+        Err(LoraRunError::Dataset(e)) => assert!(e.contains("no data class"), "{e}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // A trajectory export is the hermes-conversations class, and only that.
+    std::fs::remove_file(f.device.dataset.join("manifest.json")).expect("rm");
+    std::fs::remove_file(f.device.dataset.join("rows.jsonl")).expect("rm");
+    std::fs::write(f.device.dataset.join("trajectories.jsonl"), DATASET).expect("export");
+    assert!(matches!(
+        runner(&f, step(0.5))
+            .run(&class_job(&f.cfg, Some("orchard-notes")))
+            .await,
+        Err(LoraRunError::Dataset(_))
+    ));
+    let out = runner(&f, step(0.5))
+        .run(&class_job(&f.cfg, Some("hermes-conversations")))
+        .await
+        .expect("trajectory export");
+    assert_eq!(out.result.examples, 2);
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+#[tokio::test]
+async fn the_mount_holds_one_layout_and_nothing_else() {
+    let f = managed_fixture("managed-layout");
+    let job = class_job(&f.cfg, Some("orchard-notes"));
+    // A stray file beside the version.
+    std::fs::write(f.device.dataset.join("v1.rows.jsonl"), b"").expect("stray");
+    assert!(matches!(
+        runner(&f, step(0.5)).run(&job).await,
+        Err(LoraRunError::Dataset(_))
+    ));
+    std::fs::remove_file(f.device.dataset.join("v1.rows.jsonl")).expect("rm");
+    // Both layouts at once.
+    std::fs::write(f.device.dataset.join("trajectories.jsonl"), DATASET).expect("both");
+    assert!(matches!(
+        runner(&f, step(0.5)).run(&job).await,
+        Err(LoraRunError::Dataset(_))
+    ));
+    std::fs::remove_file(f.device.dataset.join("trajectories.jsonl")).expect("rm");
+    // A subdirectory, or a symlink in place of the rows.
+    std::fs::create_dir_all(f.device.dataset.join("more")).expect("dir");
+    assert!(matches!(
+        runner(&f, step(0.5)).run(&job).await,
+        Err(LoraRunError::Dataset(_))
+    ));
+    std::fs::remove_dir_all(f.device.dataset.join("more")).expect("rm");
+    let rows = f.device.dataset.join("rows.jsonl");
+    let real = f.dir.join("elsewhere.jsonl");
+    std::fs::rename(&rows, &real).expect("mv");
+    std::os::unix::fs::symlink(&real, &rows).expect("symlink");
+    assert!(matches!(
+        runner(&f, step(0.5)).run(&job).await,
+        Err(LoraRunError::Dataset(_))
+    ));
+    // An empty or missing mount.
+    std::fs::remove_dir_all(&f.device.dataset).expect("rm");
+    assert!(matches!(
+        runner(&f, step(0.5)).run(&job).await,
+        Err(LoraRunError::NotStaged { .. })
+    ));
+    std::fs::create_dir_all(&f.device.dataset).expect("mk");
+    assert!(matches!(
+        runner(&f, step(0.5)).run(&job).await,
+        Err(LoraRunError::Dataset(_))
+    ));
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// The first refusal a run stops at, by variant name, or "Ok".
+async fn first_refusal(r: &LoraDeltaRunner, j: &JobSpec) -> String {
+    match r.run(j).await {
+        Ok(_) => "Ok".into(),
+        Err(e) => format!("{e:?}"),
+    }
+}
+
+/// Characterization: the refusal order 1-7 in the module header, in both modes. Every check is
+/// broken at once, then fixed one at a time; each run must stop at the next check in order.
+#[tokio::test]
+async fn characterization_refusal_order_is_unchanged() {
+    for managed in [false, true] {
+        let tag = if managed { "order-managed" } else { "order-operator" };
+        let f = if managed {
+            managed_fixture(tag)
+        } else {
+            fixture(tag)
+        };
+        let good = class_job(&f.cfg, Some("orchard-notes"));
+        let mut bad_payload = good.clone();
+        bad_payload.payload["ordinal"] = serde_json::json!(1);
+        let mut r = runner(&f, None);
+        // Break 2-7.
+        r.wallet = test_wallet(2);
+        std::fs::write(f.dir.join("consent.json"), r#"{"rounds":[]}"#).expect("consent");
+        r.mark_contributed(&f.cfg.round_id(0)).expect("mark");
+        let base = f.device.model_path(&f.cfg.base_model_sha256);
+        let base_bytes = std::fs::read(&base).expect("base");
+        std::fs::remove_file(&base).expect("rm base");
+        let data_path = if managed {
+            f.device.dataset.join("rows.jsonl")
+        } else {
+            f.device.dataset.clone()
+        };
+        let data_bytes = std::fs::read(&data_path).expect("data");
+        std::fs::write(&data_path, b"not the dataset\n").expect("break data");
+
+        let want = |got: String, prefix: &str| {
+            assert!(got.starts_with(prefix), "{tag}: expected {prefix}, got {got}");
+        };
+        want(first_refusal(&r, &bad_payload).await, "BadPayload");
+        want(first_refusal(&r, &good).await, "NotInRoster");
+        r.wallet = f.wallet.clone();
+        want(first_refusal(&r, &good).await, "NoConsent");
+        std::fs::write(
+            f.dir.join("consent.json"),
+            format!("{{\"rounds\":[\"{}\"]}}", hex0x(&f.cfg.round_id(0))),
+        )
+        .expect("consent");
+        want(first_refusal(&r, &good).await, "AlreadyContributed");
+        std::fs::remove_dir_all(f.device.store.join("contributed")).expect("unmark");
+        want(first_refusal(&r, &good).await, "NoTrainer");
+        r.trainer = step(0.5);
+        want(first_refusal(&r, &good).await, "NotStaged");
+        std::fs::write(&base, &base_bytes).expect("restore base");
+        want(first_refusal(&r, &good).await, "Dataset");
+        std::fs::write(&data_path, &data_bytes).expect("restore data");
+        assert!(r.run(&good).await.is_ok(), "{tag}: all checks pass");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+}
+
+/// Characterization: the decline reasons the coordinator log and the member read, word for word.
+#[test]
+fn characterization_decline_reasons_are_unchanged() {
+    let cases: Vec<(LoraRunError, &str)> = vec![
+        (LoraRunError::BadPayload("x".into()), "payload is not a lora_delta job: x"),
+        (
+            LoraRunError::NotInRoster("0xab".into()),
+            "this device (0xab) is not on the round's roster",
+        ),
+        (
+            LoraRunError::NoConsent("0xcd".into()),
+            "the member has not consented to round 0xcd. Add it to the file named by \
+             CITRATE_FL_CONSENT_FILE to take part (D-29: consent is per round)",
+        ),
+        (
+            LoraRunError::AlreadyContributed("0xcd".into()),
+            "this device already contributed to round 0xcd; leaving the job to another device",
+        ),
+        (
+            LoraRunError::NoTrainer,
+            "no LoRA trainer is configured on this device (set CITRATE_LORA_TRAINER to the \
+             operator's trainer program); declining so another device takes the job",
+        ),
+        (
+            LoraRunError::NotStaged {
+                what: "the base model",
+                path: "/p".into(),
+                detail: "gone".into(),
+            },
+            "the base model is not staged at /p: gone",
+        ),
+        (
+            LoraRunError::HashMismatch {
+                what: "the start adapter",
+                path: "/a".into(),
+                got: "01".into(),
+                want: "02".into(),
+            },
+            "the start adapter at /a has sha256 01, the round names 02",
+        ),
+        (LoraRunError::Dataset("d".into()), "dataset: d"),
+        (LoraRunError::Training("t".into()), "training: t"),
+        (LoraRunError::Adapter("a".into()), "adapter: a"),
+        (LoraRunError::Delta("x".into()), "delta: x"),
+        (LoraRunError::Signing("s".into()), "signing: s"),
+    ];
+    for (e, want) in cases {
+        assert_eq!(e.to_string(), want);
+    }
 }

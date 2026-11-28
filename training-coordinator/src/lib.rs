@@ -36,6 +36,9 @@
 pub mod admission;
 pub mod api;
 pub mod attestation;
+/// The signed federated round catalogue, round detail and published adapter
+/// routes (L8-WP20).
+pub mod fl_catalog;
 /// Federated LoRA rounds: aggregation through `0x0110`, the round bundle and
 /// the unsigned commit intent (HUP-S9.2).
 pub mod fl_round;

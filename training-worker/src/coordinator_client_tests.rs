@@ -264,6 +264,127 @@ async fn a_failed_job_is_not_submitted() {
     assert!(!paths.contains(&"/v1/submit".to_string()), "must not submit a failed job");
 }
 
+// ── Managed mode: stop and observe (L8-WP22) ───────────────────────────
+
+fn step_name(s: &PollStep<'_>) -> &'static str {
+    match s {
+        PollStep::Leased(_) => "leased",
+        PollStep::Submitted { .. } => "submitted",
+        PollStep::SubmitFailed { .. } => "submit-failed",
+        PollStep::Failed { .. } => "failed",
+        PollStep::Abandoned(_) => "abandoned",
+    }
+}
+
+/// Sets its flag when the job holding it is dropped.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn the_observer_sees_each_step_of_a_job() {
+    let job = r#"{"id":"j1","requires":"probe","payload":{},"lease_secs":60,"max_attempts":3}"#;
+    let srv = StubServer::start(vec![(200, job), (202, ""), (200, job), (204, "")]).await;
+    let c = client(srv.url());
+    let steps = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let r2 = runs.clone();
+    let s2 = steps.clone();
+    c.poll_loop_until(
+        move |_j| {
+            let n = r2.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Ok("{}".to_string())
+                } else {
+                    Err(anyhow::anyhow!("declined"))
+                }
+            }
+        },
+        {
+            let r3 = runs.clone();
+            move || r3.load(Ordering::SeqCst) < 2
+        },
+        stop,
+        move |s| s2.lock().push(step_name(&s)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*steps.lock(), vec!["leased", "submitted", "leased", "failed"]);
+}
+
+/// SIGTERM mid-job (managed mode): the job is dropped on its thread, nothing is submitted, the
+/// loop returns, and the observer is told the lease was abandoned.
+#[tokio::test]
+async fn a_stop_mid_job_drops_the_job_and_submits_nothing() {
+    let job = r#"{"id":"j1","requires":"probe","payload":{},"lease_secs":60,"max_attempts":3}"#;
+    let srv = StubServer::start(vec![(200, job), (202, "")]).await;
+    let c = client(srv.url());
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let steps = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (tx, stop) = tokio::sync::watch::channel(false);
+    let d2 = dropped.clone();
+    let s2 = steps.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = tx.send(true);
+        // Keep the sender alive past the stop.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        c.poll_loop_until(
+            move |_j| {
+                let flag = DropFlag(d2.clone());
+                async move {
+                    let _flag = flag;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok("{}".to_string())
+                }
+            },
+            || true,
+            stop,
+            move |s| s2.lock().push(step_name(&s)),
+        ),
+    )
+    .await
+    .expect("the loop stops well before the job would have finished")
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(dropped.load(Ordering::SeqCst), "the job was dropped");
+    assert_eq!(*steps.lock(), vec!["leased", "abandoned"]);
+    let paths: Vec<String> = srv.requests().into_iter().map(|(p, _)| p).collect();
+    assert!(!paths.contains(&"/v1/submit".to_string()), "{paths:?}");
+}
+
+#[tokio::test]
+async fn a_stop_while_idle_ends_the_loop_promptly() {
+    let srv = StubServer::start(vec![(204, "")]).await;
+    let c = CoordinatorClient::new(srv.url(), wallet()).with_backoff(Backoff {
+        initial: Duration::from_secs(60),
+        max: Duration::from_secs(60),
+    });
+    let (tx, stop) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = tx.send(true);
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        c.poll_loop_until(|_j| async { Ok(String::new()) }, || true, stop, |_| {}),
+    )
+    .await
+    .expect("an idle loop wakes for the stop")
+    .unwrap();
+}
+
 // ── Backoff ────────────────────────────────────────────────────────────
 
 #[tokio::test]

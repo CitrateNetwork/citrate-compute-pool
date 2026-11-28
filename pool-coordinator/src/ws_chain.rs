@@ -522,12 +522,26 @@ mod tests {
     /// The subscriber refuses a plaintext ws:// URL to a non-loopback host
     /// before it dials anything. TEST-NET-1 (192.0.2.0/24) is reserved and
     /// unrouted; with the gate in place no connection is attempted at all.
-    #[tokio::test]
-    async fn connect_refuses_plaintext_ws_to_a_remote_host_before_dialing() {
+    ///
+    /// Holds `outbound::ENV_TEST_LOCK` for the whole check: another test sets
+    /// `CITRATE_POOL_ALLOW_INSECURE_OUTBOUND` under that lock, and the gate
+    /// must read the unset variable here. A sync test with its own runtime, so
+    /// the std mutex is never held across an `.await` of the test harness.
+    #[test]
+    fn connect_refuses_plaintext_ws_to_a_remote_host_before_dialing() {
+        let _g = crate::outbound::ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let subscriber =
             WsChainSubscriber::new("ws://192.0.2.1:9".to_string(), H160::repeat_byte(0xDD));
-        let out = tokio::time::timeout(std::time::Duration::from_secs(5), subscriber.connect())
-            .await
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let out = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), subscriber.connect()).await
+            })
             .expect("the outbound gate must refuse immediately, not dial");
         match out {
             Ok(_) => panic!("a plaintext remote ws:// subscription must be refused"),

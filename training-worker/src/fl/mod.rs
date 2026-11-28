@@ -22,11 +22,19 @@
 //!
 //! Wire formats are specified in citrate-chain `docs/fl/FL_ROUND_V1.md`; the
 //! chain's replay tool is a second, independent implementation of them.
+//!
+//! On a member's computer citrate-core runs the worker in managed mode
+//! ([`managed`]): one config file instead of environment variables, one exported
+//! dataset version as input ([`manifest_v1`]), and an events file core reads.
 
 pub mod belnap;
 pub mod dataset;
 pub mod delta;
-pub mod gguf;
+/// The GGUF LoRA adapter format is owned by the trainer crate (`citrate-lora-trainer`), so the
+/// trainer and the worker check adapters with one reader.
+pub use citrate_lora_trainer::gguf;
+pub mod managed;
+pub mod manifest_v1;
 pub mod round;
 pub mod runner;
 pub mod trainer;
