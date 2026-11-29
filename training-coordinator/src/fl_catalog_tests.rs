@@ -60,6 +60,7 @@ fn meta(cfg: &RoundConfig, ordinal: u64) -> RoundMeta {
         lora_rank: 16,
         opens_at: 1_800_000_000,
         closes_at: 1_800_086_400,
+        terms: None,
     }
 }
 
@@ -110,6 +111,7 @@ fn the_entry_joins_the_round_file_with_the_job_state() {
             "ordinal",
             "roundId",
             "startAdapterSha256",
+            "terms",
             "title",
         ]
     );
@@ -206,6 +208,7 @@ fn cold_app(name: &str) -> (Shared, B32, RoundCatalogEntry, PathBuf) {
         catalog,
         signer,
         Some(rounds.clone()),
+        40204,
         std::time::Duration::ZERO,
     );
     (app, key, entry, round_dir(&rounds, &key).join("bundle.json"))
@@ -218,6 +221,7 @@ fn grace_app(name: &str, grace: std::time::Duration) -> (Shared, B32, RoundCatal
         app.catalog.clone(),
         app.signer.clone(),
         app.rounds.clone(),
+        app.chain_id,
         grace,
     );
     (app, key, entry, bundle)
@@ -630,4 +634,114 @@ fn the_passphrase_file_must_be_private() {
     assert!(read_passphrase_file(&p).expect_err("empty").contains("empty"));
     assert!(load_operator(&dir.join("none.json"), &p, "0x11").is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- L8-WP20b: chainId on the signed bodies and the hash-pinned round terms ----
+
+const TERMS_SHA: &str = "0x00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+#[test]
+fn terms_absent_is_null_on_the_wire() {
+    let (s, cfg) = state();
+    let c = Catalog::build(&[meta(&cfg, 7)], &s).expect("catalogue");
+    let v = serde_json::to_value(c.get(&cfg.round_id(7)).expect("entry")).expect("json");
+    assert!(v.as_object().expect("obj").contains_key("terms"), "the key is present");
+    assert_eq!(v["terms"], serde_json::Value::Null);
+}
+
+#[test]
+fn terms_are_a_hash_pinned_https_reference_and_nothing_else() {
+    let (s, cfg) = state();
+    let mut m = meta(&cfg, 7);
+    m.terms = Some(RoundTerms {
+        url: "https://citrate.ai/rounds/public-1/terms.pdf".into(),
+        sha256: TERMS_SHA.to_ascii_uppercase().replacen("0X", "0x", 1),
+    });
+    let c = Catalog::build(&[m], &s).expect("catalogue");
+    let v = serde_json::to_value(c.get(&cfg.round_id(7)).expect("entry")).expect("json");
+    assert_eq!(
+        v["terms"],
+        serde_json::json!({"url": "https://citrate.ai/rounds/public-1/terms.pdf", "sha256": TERMS_SHA}),
+        "the hash is normalised to lowercase"
+    );
+    let mut keys: Vec<&str> = v["terms"].as_object().expect("obj").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["sha256", "url"], "no amount, schedule or pool field exists");
+}
+
+#[test]
+fn bad_terms_refuse_the_boot() {
+    let (s, cfg) = state();
+    for (url, sha) in [
+        ("http://citrate.ai/t.pdf", TERMS_SHA),
+        ("https://", TERMS_SHA),
+        ("https://citrate.ai/a b", TERMS_SHA),
+        ("https://citrate.ai/t\u{7}", TERMS_SHA),
+        ("https://user:pw@citrate.ai/t", TERMS_SHA),
+        ("https://citrate.ai/t.pdf", "0x1234"),
+        ("https://citrate.ai/t.pdf", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+    ] {
+        let mut m = meta(&cfg, 7);
+        m.terms = Some(RoundTerms { url: url.into(), sha256: sha.into() });
+        assert!(refused(&[m], &s).contains("terms"), "{url} {sha}");
+    }
+    let mut m = meta(&cfg, 7);
+    m.terms = Some(RoundTerms { url: format!("https://citrate.ai/{}", "a".repeat(600)), sha256: TERMS_SHA.into() });
+    assert!(refused(&[m], &s).contains("terms"), "over-long url");
+}
+
+#[test]
+fn the_round_file_terms_object_is_strict() {
+    let one = |terms: &str| {
+        format!(
+            r#"[{{"roundId":"0x{}","title":"t","kind":"open","groupHash":null,"dataClass":"x","loraRank":1,"opensAt":1,"closesAt":2{terms}}}]"#,
+            "11".repeat(32)
+        )
+    };
+    let parse = |j: &str| serde_json::from_str::<Vec<RoundMeta>>(j);
+    assert!(parse(&one("")).expect("terms may be left out")[0].terms.is_none());
+    assert!(parse(&one(r#","terms":null"#)).expect("null")[0].terms.is_none());
+    assert!(parse(&one(&format!(r#","terms":{{"url":"https://a.b/t","sha256":"{TERMS_SHA}"}}"#))).is_ok());
+    assert!(
+        parse(&one(&format!(r#","terms":{{"url":"https://a.b/t","sha256":"{TERMS_SHA}","amount":"1"}}"#))).is_err(),
+        "an amount (or any other field) in the terms object is refused"
+    );
+}
+
+#[test]
+fn chain_id_is_parsed_strictly() {
+    assert_eq!(parse_chain_id("40204"), Ok(40204));
+    for bad in ["", "0", "-1", "0x9d0c", " 40204", "40204 ", "4e4", "18446744073709551616"] {
+        assert!(parse_chain_id(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// Shared terms-URL vector (the same list is in citrate-compute-pool fl_catalog_tests.rs and
+/// citrate-core lanes/l8/fl_catalog_tests.rs): `true` is accepted by both sides.
+const TERMS_URL_CASES: &[(&str, bool)] = &[
+    ("https://citrate.ai/rounds/public-1/terms.pdf", true),
+    ("https://terms.citrate.ai/r/1?v=2", true),
+    ("http://citrate.ai/t.pdf", false),
+    ("https://", false),
+    ("https:///t", false),
+    ("https://:443/x", false),
+    ("https://u@citrate.ai/t", false),
+    ("https://user:pw@citrate.ai/t", false),
+    ("https://good.example\\.evil.example/terms", false),
+    ("https://good.example%2F@evil.example/t", false),
+    ("https://citrate.ai/a%20b", false),
+    ("https://citrate.ai:8443/t", false),
+    ("https://citrate.ai:443/t", false),
+    ("https://Citrate.ai/t", false),
+    ("https://citrate.ai", false),
+    ("https://citrate.ai/a b", false),
+    ("https://citrate.ai/t\u{7}", false),
+    ("https://citr\u{e4}te.ai/t", false),
+];
+
+#[test]
+fn terms_urls_follow_the_shared_vector() {
+    for (u, ok) in TERMS_URL_CASES {
+        assert_eq!(valid_terms_url(u), *ok, "{u:?}");
+    }
 }
