@@ -111,7 +111,7 @@ pub struct RoundMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoundTerms {
-    /// `https://` only, no credentials, at most [`MAX_TERMS_URL`] bytes.
+    /// See [`valid_terms_url`].
     pub url: String,
     /// `0x` + 64 hex (served lowercase).
     pub sha256: String,
@@ -120,15 +120,27 @@ pub struct RoundTerms {
 /// Longest terms URL accepted.
 pub const MAX_TERMS_URL: usize = 512;
 
+/// The terms link a member may be shown: `https`, a host, no user, password or port, no `\` or
+/// `%` anywhere, printable ASCII, at most [`MAX_TERMS_URL`] bytes, and already in the form a URL
+/// parser (`url::Url`, as browsers read it) gives back, so the host in the signed string is the
+/// host a reader opens.
 fn valid_terms_url(u: &str) -> bool {
-    let Some(rest) = u.strip_prefix("https://") else {
+    if u.len() > MAX_TERMS_URL
+        || !u.bytes().all(|b| b.is_ascii_graphic())
+        || u.contains('\\')
+        || u.contains('%')
+    {
+        return false;
+    }
+    let Ok(p) = url::Url::parse(u) else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    u.len() <= MAX_TERMS_URL
-        && !host.is_empty()
-        && !host.contains('@')
-        && u.bytes().all(|b| b.is_ascii_graphic())
+    p.scheme() == "https"
+        && p.host_str().is_some_and(|h| !h.is_empty())
+        && p.username().is_empty()
+        && p.password().is_none()
+        && p.port().is_none()
+        && p.as_str() == u
 }
 
 /// Parse `CITRATE_COORDINATOR_CHAIN_ID`: a positive decimal integer, nothing
