@@ -12,7 +12,8 @@
 //! - [`ops`]: the per-row ops of a Gemma block with their backward (RMSNorm, GeGLU, softcap,
 //!   cross-entropy; WP23c1a);
 //! - [`attn`]: causal attention with grouped KV heads, a sliding window and RoPE, with their
-//!   backward (WP23c1b).
+//!   backward (WP23c1b);
+//! - [`gemma4`]: Gemma 4 E4B's configuration and tensor layout from the GGUF header (WP23c2a).
 //!
 //! Nothing here trains a model yet; the probe's verdict stays `NoEngine` until the
 //! training loop lands (WP23d2).

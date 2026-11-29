@@ -22,14 +22,25 @@ fn toy_kv() -> Vec<(String, Value)> {
         ("gemma4.attention.value_length_swa".into(), u(2)),
         ("gemma4.rope.freq_base".into(), Value::F32(1_000_000.0)),
         ("gemma4.rope.freq_base_swa".into(), Value::F32(10_000.0)),
-        ("gemma4.attention.layer_norm_rms_epsilon".into(), Value::F32(1e-6)),
+        (
+            "gemma4.attention.layer_norm_rms_epsilon".into(),
+            Value::F32(1e-6),
+        ),
         ("gemma4.final_logit_softcapping".into(), Value::F32(30.0)),
         ("gemma4.attention.sliding_window".into(), u(512)),
         ("gemma4.attention.shared_kv_layers".into(), u(2)),
         ("gemma4.embedding_length_per_layer_input".into(), u(2)),
         (
             "gemma4.attention.sliding_window_pattern".into(),
-            Value::Array(7, vec![Value::Bool(true), Value::Bool(false), Value::Bool(true), Value::Bool(false)]),
+            Value::Array(
+                7,
+                vec![
+                    Value::Bool(true),
+                    Value::Bool(false),
+                    Value::Bool(true),
+                    Value::Bool(false),
+                ],
+            ),
         ),
     ]
 }
@@ -78,11 +89,18 @@ fn toy_tensors(skip: Option<&str>) -> Vec<(String, Vec<u64>)> {
 }
 
 fn toy(kv: Vec<(String, Value)>, tensors: Vec<(String, Vec<u64>)>) -> crate::gguf::Gguf {
-    let values: Vec<Vec<f32>> = tensors.iter().map(|(_, d)| vec![0.0; d.iter().product::<u64>() as usize]).collect();
+    let values: Vec<Vec<f32>> = tensors
+        .iter()
+        .map(|(_, d)| vec![0.0; d.iter().product::<u64>() as usize])
+        .collect();
     let outs: Vec<OutTensor<'_>> = tensors
         .iter()
         .zip(&values)
-        .map(|((name, dims), v)| OutTensor { name, dims, values: v })
+        .map(|((name, dims), v)| OutTensor {
+            name,
+            dims,
+            values: v,
+        })
         .collect();
     let bytes = encode_f32(&kv, &outs).expect("encode");
     read_header(IoCursor::new(bytes)).expect("header")
@@ -92,10 +110,19 @@ fn toy(kv: Vec<(String, Value)>, tensors: Vec<(String, Vec<u64>)>) -> crate::ggu
 fn the_config_reads_the_real_metadata_keys() {
     let g = toy(toy_kv(), toy_tensors(None));
     let c = Gemma4Config::from_gguf(&g).expect("config");
-    assert_eq!((c.n_layer, c.n_embd, c.n_ff, c.n_head, c.n_head_kv), (4, 8, 16, 2, 1));
-    assert_eq!((c.head_dim, c.head_dim_swa, c.per_layer_input, c.vocab), (4, 2, 2, 10));
+    assert_eq!(
+        (c.n_layer, c.n_embd, c.n_ff, c.n_head, c.n_head_kv),
+        (4, 8, 16, 2, 1)
+    );
+    assert_eq!(
+        (c.head_dim, c.head_dim_swa, c.per_layer_input, c.vocab),
+        (4, 2, 2, 10)
+    );
     assert_eq!((c.sliding_window, c.shared_kv_layers), (512, 2));
-    assert_eq!((c.rope_base, c.rope_base_swa, c.softcap), (1_000_000.0, 10_000.0, 30.0));
+    assert_eq!(
+        (c.rope_base, c.rope_base_swa, c.softcap),
+        (1_000_000.0, 10_000.0, 30.0)
+    );
     assert_eq!(c.swa_pattern, vec![true, false, true, false]);
 }
 
@@ -142,7 +169,10 @@ fn a_shared_layer_that_carries_its_own_kv_is_refused() {
     t.push(("blk.3.attn_k.weight".into(), vec![8, 4]));
     let g = toy(toy_kv(), t);
     let c = Gemma4Config::from_gguf(&g).expect("config");
-    assert!(c.check_layout(&g).is_err(), "a shared-KV layer has no K of its own");
+    assert!(
+        c.check_layout(&g).is_err(),
+        "a shared-KV layer has no K of its own"
+    );
 }
 
 #[test]
@@ -153,16 +183,25 @@ fn bad_metadata_is_refused_by_name() {
         ("gemma4.attention.head_count_kv", Value::U32(3)),
         ("gemma4.attention.shared_kv_layers", Value::U32(4)),
         ("gemma4.final_logit_softcapping", Value::F32(f32::NAN)),
-        ("gemma4.attention.sliding_window_pattern", Value::Array(7, vec![Value::Bool(true)])),
+        (
+            "gemma4.attention.sliding_window_pattern",
+            Value::Array(7, vec![Value::Bool(true)]),
+        ),
     ] {
         let kv: Vec<(String, Value)> = toy_kv()
             .into_iter()
             .map(|(k, v)| if k == key { (k, value.clone()) } else { (k, v) })
             .collect();
         let e = Gemma4Config::from_gguf(&toy(kv, toy_tensors(None))).expect_err(key);
-        assert!(e.to_string().contains(key) || key == "general.architecture", "{key}: {e}");
+        assert!(
+            e.to_string().contains(key) || key == "general.architecture",
+            "{key}: {e}"
+        );
     }
-    let kv: Vec<(String, Value)> = toy_kv().into_iter().filter(|(k, _)| k != "gemma4.rope.freq_base_swa").collect();
+    let kv: Vec<(String, Value)> = toy_kv()
+        .into_iter()
+        .filter(|(k, _)| k != "gemma4.rope.freq_base_swa")
+        .collect();
     let e = Gemma4Config::from_gguf(&toy(kv, toy_tensors(None))).expect_err("missing key");
     assert!(e.to_string().contains("gemma4.rope.freq_base_swa"), "{e}");
 }
@@ -178,9 +217,20 @@ fn the_real_e4b_header_reads_as_the_adr_records() {
     };
     let g = crate::gguf::read_header_path(std::path::Path::new(&path)).expect("header");
     let c = Gemma4Config::from_gguf(&g).expect("config");
-    assert_eq!((c.n_layer, c.n_embd, c.n_ff, c.n_head, c.n_head_kv), (42, 2560, 10240, 8, 2));
-    assert_eq!((c.head_dim, c.head_dim_swa, c.per_layer_input, c.vocab), (512, 256, 256, 262_144));
+    assert_eq!(
+        (c.n_layer, c.n_embd, c.n_ff, c.n_head, c.n_head_kv),
+        (42, 2560, 10240, 8, 2)
+    );
+    assert_eq!(
+        (c.head_dim, c.head_dim_swa, c.per_layer_input, c.vocab),
+        (512, 256, 256, 262_144)
+    );
     assert_eq!((c.sliding_window, c.shared_kv_layers), (512, 18));
-    assert_eq!(c.swa_pattern.iter().filter(|s| !**s).count(), 7, "7 global layers in 42");
-    c.check_layout(&g).expect("every E4B tensor present with its shape and a type the engine reads");
+    assert_eq!(
+        c.swa_pattern.iter().filter(|s| !**s).count(),
+        7,
+        "7 global layers in 42"
+    );
+    c.check_layout(&g)
+        .expect("every E4B tensor present with its shape and a type the engine reads");
 }
