@@ -569,6 +569,10 @@ struct Stamp {
 }
 
 impl Stamp {
+    fn settled(&self, _now: std::time::SystemTime, _grace: std::time::Duration) -> bool {
+        true
+    }
+
     fn of(m: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let file = {
@@ -895,11 +899,23 @@ async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>
     r
 }
 
+pub const DEFAULT_RACY_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn new_app(
     coord: Arc<Coordinator>,
     catalog: Arc<Catalog>,
     signer: Arc<OperatorSigner>,
     rounds: Option<PathBuf>,
+) -> Shared {
+    new_app_with_grace(coord, catalog, signer, rounds, DEFAULT_RACY_GRACE)
+}
+
+fn new_app_with_grace(
+    coord: Arc<Coordinator>,
+    catalog: Arc<Catalog>,
+    signer: Arc<OperatorSigner>,
+    rounds: Option<PathBuf>,
+    _grace: std::time::Duration,
 ) -> Shared {
     Arc::new(CatalogApp {
         coord,
