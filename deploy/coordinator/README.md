@@ -248,9 +248,12 @@ round file, this binary or its answers.
 
 The address is the one the network profile publishes as
 `flCoordinator.operatorAddress`, which core checks every catalogue against.
-Custody of this key (owner decision L8-Q1: KMS-held, Citrate Inc. until Citrate
-Labs is incorporated) and the host belong to the default coordinator runbook
-(L8-WP25); this section only names what the binary reads.
+Custody of this key (owner decision L8-Q1, amended 2026-11-29: held in 1Password,
+its own vault, read by a dedicated service account on a DigitalOcean droplet
+behind Cloudflare DNS; Citrate Inc. until Citrate Labs is incorporated) and the
+host belong to the default coordinator runbook (L8-WP25) and
+`FL_COORDINATOR_DEPLOY_PROPOSAL_2026-11-29.md`; this section only names what the
+binary reads.
 
 **Publishing a round's adapter.** Run the aggregator with its output in the
 rounds directory:
@@ -292,8 +295,9 @@ anywhere in it.
 ### Stage 1: open for contribution (0.6.0, payouts dark)
 
 1. **Host.** A non-producer host (CV-10), never a block producer.
-2. **Operator key**, one per network, held as decided in L8-Q1. Note its
-   address for the network profile.
+2. **Operator key**, one per network, held as decided in L8-Q1 (1Password,
+   read at start into tmpfs; see `FL_COORDINATOR_DEPLOY_PROPOSAL_2026-11-29.md`).
+   Note its address for the network profile.
 3. **Round jobs** for the public round, with its data class:
    `citrate-fl-round jobs --config <round.json> --ordinal <N> --data-class <class>`.
 4. **Round file entry** (`CITRATE_COORDINATOR_FL_ROUNDS`), kind `open` and no
