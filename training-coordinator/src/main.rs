@@ -191,6 +191,7 @@ fn catalog_from_env(
         Arc::new(catalog),
         Arc::new(signer),
         published,
+        0,
     )))
 }
 

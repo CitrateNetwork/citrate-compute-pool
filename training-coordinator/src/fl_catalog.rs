@@ -98,6 +98,19 @@ pub struct RoundMeta {
     pub opens_at: u64,
     /// Unix seconds.
     pub closes_at: u64,
+    #[serde(default)]
+    pub terms: Option<RoundTerms>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoundTerms {
+    pub url: String,
+    pub sha256: String,
+}
+
+pub fn parse_chain_id(_s: &str) -> Result<u64, String> {
+    Err("red".into())
 }
 
 /// A catalogue entry (lane L8 §3.1 `RoundCatalogEntry`).
@@ -922,6 +935,7 @@ pub fn catalog_router(
     catalog: Arc<Catalog>,
     signer: Arc<OperatorSigner>,
     rounds: Option<PathBuf>,
+    _chain_id: u64,
 ) -> Router {
     let with_adapter = rounds.is_some();
     let app = new_app(coord, catalog, signer, rounds);
