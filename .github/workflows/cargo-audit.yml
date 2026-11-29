@@ -40,10 +40,15 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          toolchain: "1.96.0" # rust-toolchain.toml channel (check-dalek-avx512.py)
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
+
+      - name: RUSTSEC-2026-0620 acceptance guard (curve25519-dalek 4.x AVX-512 backend)
+        run: |
+          python3 scripts/ci/check-dalek-avx512.py --self-test
+          python3 scripts/ci/check-dalek-avx512.py
 
       - name: Run cargo audit
         # `cargo audit` reads ~/.cargo/audit.toml not project-local,
@@ -52,25 +57,13 @@ jobs:
         # lives in the project-root `audit.toml` for assessor
         # convenience; it is not consumed by the tool.
         #
-        # REM-15a (open — upstream-blocked):
-        #   - RUSTSEC-2026-0119 hickory-proto O(n²) DoS — needs
-        #     libp2p-mdns upstream bump to hickory >=0.26.1
-        #   - RUSTSEC-2026-0118 hickory-proto NSEC3 — no fix available
-        # NOTE: compute-pool does not use mdns (libp2p features
-        # exclude it); the hickory path is in-lockfile but not
-        # in-binary. See audit.toml for full reasoning.
-        #
-        # CCP-06 (federation graded audit 2026-09-02):
-        #   - RUSTSEC-2026-0185 quinn-proto memory exhaustion —
-        #     lockfile-only, NOT in-binary (compute-pool's libp2p
-        #     feature list excludes `quic`; `cargo tree -i quinn-proto
-        #     -e normal` prints nothing). Ignored with the same
-        #     in-lockfile-not-in-binary rationale as hickory; prefer a
-        #     bump the moment a quic transport is enabled.
-        #   The two other CCP-06 advisories were CLOSED by dep bumps,
-        #   so they carry no --ignore:
-        #   - RUSTSEC-2026-0204 crossbeam-epoch (was in-binary) → 0.9.20
-        #   - RUSTSEC-2026-0258 h2 → 0.4.19
+        # Closed by the libp2p 0.56 -> 0.57 bump (2026-11-29), so they carry no --ignore:
+        #   - REM-15a: RUSTSEC-2026-0118/0119 and the fifteen 2026-05xx hickory-proto /
+        #     hickory-resolver advisories (hickory 0.26.4 now)
+        #   - CCP-06: RUSTSEC-2026-0185 quinn-proto (0.11.19 now)
+        #   - RUSTSEC-2026-0534 libp2p-gossipsub (0.50.1 now)
+        # Earlier CCP-06 closures by dep bumps: RUSTSEC-2026-0204 crossbeam-epoch (0.9.20),
+        # RUSTSEC-2026-0258 h2 (0.4.19).
         #
         # When any ignored advisory closes upstream, REMOVE its
         # --ignore flag here + the entry in audit.toml. Failure is the
@@ -80,12 +73,16 @@ jobs:
         # The step below fails the job once that date passes: re-decide,
         # do not renew by reflex.
         #   - RUSTSEC-2026-0387 crypto-bigint: tracked in CitrateNetwork/citrate-security#204
-        #   - hickory-proto / hickory-resolver 0.25 (15): lockfile-only, same
-        #     path and rationale as REM-15a; clears with the libp2p 0.57 bump
         #   - zip 1.1.4 (6): only under the optional candle-gpu feature (off by
         #     default); clears with a candle bump
-        #   - RUSTSEC-2026-0534 libp2p-gossipsub: fixed in 0.50.1, which needs
-        #     the libp2p 0.57 umbrella bump
+        #
+        # Dated acceptance, EXPIRES 2027-02-28 (2026-11-29; see audit.toml):
+        #   - RUSTSEC-2026-0620 curve25519-dalek 4.1.3: lockfile only. Native builds
+        #     compile 5.1.0 (the fix); 4.1.3 is reached only through snow's wasm32
+        #     resolver. The guard step above and the dalek-0620 job in ci.yml fail if
+        #     that changes (a 5.0.x row, a toolchain other than the pinned one, a build
+        #     setting that compiles the AVX-512 backend, a native build that compiles
+        #     4.1.3 with that backend) or after that day. Tracked in #43.
         run: |
           if [ "$(date -u +%Y-%m-%d)" \> "2027-01-31" ]; then
             echo "::error::dated cargo-audit acceptances expired on 2027-01-31; re-decide them in audit.toml and here"
@@ -93,26 +90,8 @@ jobs:
           fi
           cargo audit \
             --color always \
-            --ignore RUSTSEC-2026-0118 \
-            --ignore RUSTSEC-2026-0119 \
-            --ignore RUSTSEC-2026-0185 \
             --ignore RUSTSEC-2026-0387 \
-            --ignore RUSTSEC-2026-0534 \
-            --ignore RUSTSEC-2026-0487 \
-            --ignore RUSTSEC-2026-0489 \
-            --ignore RUSTSEC-2026-0490 \
-            --ignore RUSTSEC-2026-0491 \
-            --ignore RUSTSEC-2026-0504 \
-            --ignore RUSTSEC-2026-0505 \
-            --ignore RUSTSEC-2026-0511 \
-            --ignore RUSTSEC-2026-0512 \
-            --ignore RUSTSEC-2026-0514 \
-            --ignore RUSTSEC-2026-0530 \
-            --ignore RUSTSEC-2026-0531 \
-            --ignore RUSTSEC-2026-0532 \
-            --ignore RUSTSEC-2026-0549 \
-            --ignore RUSTSEC-2026-0550 \
-            --ignore RUSTSEC-2026-0551 \
+            --ignore RUSTSEC-2026-0620 \
             --ignore RUSTSEC-2026-0367 \
             --ignore RUSTSEC-2026-0368 \
             --ignore RUSTSEC-2026-0369 \
