@@ -172,8 +172,8 @@ serves three read-only routes:
 
 | Route | Answer |
 |---|---|
-| `GET /v1/rounds` | `{"v":1,"rounds":[RoundCatalogEntry…],"issuedAt":N,"sig":"0x…"}` |
-| `GET /v1/rounds/{id}` | `{"v":1,"round":RoundCatalogEntry,"counts":{…},"issuedAt":N,"sig":"0x…"}` |
+| `GET /v1/rounds` | `{"v":1,"chainId":N,"rounds":[RoundCatalogEntry…],"issuedAt":N,"sig":"0x…"}` |
+| `GET /v1/rounds/{id}` | `{"v":1,"chainId":N,"round":RoundCatalogEntry,"counts":{…},"issuedAt":N,"sig":"0x…"}` |
 | `GET /v1/rounds/{id}/adapter` | the merged adapter of a published round, with `x-citrate-sha256` and `x-citrate-record-digest` (only when `CITRATE_COORDINATOR_FL_DELTA_DIR` is set) |
 
 `sig` is EIP-191 (`personal_sign`) by the operator key over
@@ -270,7 +270,8 @@ roots and record digest follow from its leaves, and
 the consumer, which reads FRL itself; the coordinator does not claim it.
 
 Verdicts and adapter bytes are cached per file generation (size, mtime, inode,
-change time; on Linux, which this unit targets), so a replaced, edited or deleted `bundle.json` or merged adapter
+change time; on Linux, which this unit targets), and only once the file has
+been unchanged for 2 s (file times come from a coarse clock), so a replaced, edited or deleted `bundle.json` or merged adapter
 is judged again on the next request, and the cache never answers for a file
 that is gone. One bundle is read and verified at a time, and one adapter read
 at a time, whatever the request rate; a client that cancels its request does
@@ -279,6 +280,75 @@ over, so no reader sees a half-written file.
 
 **Rollback:** unset `CITRATE_COORDINATOR_FL_ROUNDS` and restart. The routes then
 do not exist; every other route is unchanged.
+
+## The public Citrate round (L8-WP25, owner-run)
+
+One public, open round run by Citrate, shown first in core's Train together
+flow. This section is the runbook; the owner (or the ops person the owner
+names) runs it. Every value below in angle brackets is the owner's to set; no
+value is chosen in this repo, and no amount, schedule or pool is written
+anywhere in it.
+
+### Stage 1: open for contribution (0.6.0, payouts dark)
+
+1. **Host.** A non-producer host (CV-10), never a block producer.
+2. **Operator key**, one per network, held as decided in L8-Q1. Note its
+   address for the network profile.
+3. **Round jobs** for the public round, with its data class:
+   `citrate-fl-round jobs --config <round.json> --ordinal <N> --data-class <class>`.
+4. **Round file entry** (`CITRATE_COORDINATOR_FL_ROUNDS`), kind `open` and no
+   terms yet:
+
+   ```json
+   [{
+     "roundId": "<0x + 64 hex, from the round config and ordinal>",
+     "title": "<the round's public title>",
+     "kind": "open",
+     "groupHash": null,
+     "dataClass": "<class>",
+     "loraRank": <1 to 256>,
+     "opensAt": <unix seconds>,
+     "closesAt": <unix seconds>,
+     "terms": null
+   }]
+   ```
+
+   The coordinator refuses to boot on a placeholder: `roundId` must be real
+   hex, the window real numbers.
+5. **Environment:** the round file, the keystore, the passphrase credential,
+   `CITRATE_COORDINATOR_OPERATOR_ADDRESS` and `CITRATE_COORDINATOR_CHAIN_ID`
+   (the network's chain id). Start, then check: `GET /v1/rounds` lists the
+   round with `"terms": null`, `chainId` equal to the network's, and a `sig`
+   that recovers to the operator address.
+6. **Network profile** (core, an L0 release change): set `flCoordinator`
+   (`url`, `operator`, `operatorAddress`) for the network.
+
+Members then see the public round first and can contribute. Core shows "terms
+not published yet" and "payouts are not open yet"; no wording about SALT is
+shown in this stage.
+
+### Stage 2: the funded round (after `v060-contracts-freeze` and the G-SEC re-review)
+
+Payouts open only after the contracts freeze is cut and the private payout
+fixes pass G-SEC. Then the funded round opens as one owner step, with nothing
+to build:
+
+1. **Publish the round's terms** (pool, amount and schedule, as the owner sets
+   them) as a document at a stable `https` URL, and compute its SHA-256.
+2. **Add the reference** to the round file entry and restart:
+   `"terms": {"url": "<https URL>", "sha256": "<0x + 64 hex>"}`. Only these two
+   fields are accepted; the document itself is never copied into the round
+   file or the catalogue.
+3. **Open payouts** through the existing core payouts gate (the owner's
+   `payoutsOpen` decision for the network). Nothing in this repo opens them.
+
+Core then shows the terms link (after checking the document against its hash)
+and, only in that state, the discretionary line "Contributions to this round
+may be eligible for SALT under the round's published terms." Settlement on
+this coordinator stays `shadow` until the owner changes it.
+
+**Rollback** of stage 2: set `"terms": null` and restart; core returns to
+"terms not published yet". Closing payouts is the payouts gate's own rollback.
 
 ## Admission policy (PBA-L3b-001)
 
