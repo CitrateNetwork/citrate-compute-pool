@@ -6,8 +6,10 @@
 //!
 //! This slice (WP23b1) has the pieces under every adapted layer: [`quant`] reads the frozen base
 //! model's rows from their GGML blocks, and [`lora`] is the adapted linear layer with its
-//! backward. Nothing here trains a model yet; the probe's verdict stays `NoEngine` until the
+//! backward, and [`optim`] has AdamW, the round-seeded start for a zero `lora_a` and the run
+//! deadline (WP23b2). Nothing here trains a model yet; the probe's verdict stays `NoEngine` until the
 //! training loop lands (WP23d2).
 
 pub mod lora;
+pub mod optim;
 pub mod quant;
