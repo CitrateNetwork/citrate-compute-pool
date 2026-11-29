@@ -548,6 +548,8 @@ struct CatalogApp {
     /// One cold adapter read at a time, so concurrent first requests do not
     /// each hold a copy of the file.
     adapter_load: Arc<tokio::sync::Mutex<()>>,
+    /// [`DEFAULT_RACY_GRACE`] in production; tests that count cache hits set zero.
+    racy_grace: std::time::Duration,
 }
 
 struct CachedAdapter {
@@ -560,7 +562,9 @@ struct CachedAdapter {
 /// A file's generation: length, modification time and, on unix, device,
 /// inode and change time. An atomic replace gets a new inode and any in-place
 /// write moves the change time, which no caller can set back, so a replaced
-/// file never matches its old stamp even with its size and mtime preserved.
+/// file never matches its old stamp even with its size and mtime preserved,
+/// provided the write lands in a later clock tick than the stamp. Within one
+/// tick it may not, which is why only a [`Stamp::settled`] stamp is cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     len: u64,
@@ -569,6 +573,33 @@ struct Stamp {
 }
 
 impl Stamp {
+    /// True when the file's last change (the later of its mtime and, on unix,
+    /// its change time) is at least `grace` before `now`, the moment the stamp
+    /// was taken. A file time after `now` (a clock set back) is never settled.
+    fn settled(&self, now: std::time::SystemTime, grace: std::time::Duration) -> bool {
+        if grace.is_zero() {
+            return true;
+        }
+        #[cfg(unix)]
+        let changed = {
+            let (_, _, secs, nsec) = self.file;
+            match (u64::try_from(secs), u32::try_from(nsec)) {
+                (Ok(s), Ok(n)) => {
+                    Some(std::time::UNIX_EPOCH + std::time::Duration::new(s, n.min(999_999_999)))
+                }
+                _ => None,
+            }
+        };
+        #[cfg(not(unix))]
+        let changed: Option<std::time::SystemTime> = None;
+        let last = match (self.modified, changed) {
+            (Some(m), Some(c)) => m.max(c),
+            (Some(t), None) | (None, Some(t)) => t,
+            (None, None) => return false,
+        };
+        now.duration_since(last).is_ok_and(|age| age >= grace)
+    }
+
     fn of(m: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let file = {
@@ -652,6 +683,7 @@ fn lookup_published(
     verify: bool,
 ) -> Lookup {
     let path = round_dir(rounds, &key).join("bundle.json");
+    let taken = std::time::SystemTime::now();
     let stamp = match stamp_of(&path) {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -680,7 +712,12 @@ fn lookup_published(
             Err(err)
         }
     };
-    app.verdicts.lock().insert(key, (stamp, v.clone()));
+    if stamp.settled(taken, app.racy_grace) {
+        app.verdicts.lock().insert(key, (stamp, v.clone()));
+    } else {
+        // Racy: judged afresh next time, and no older verdict may answer for it.
+        app.verdicts.lock().remove(&key);
+    }
     Lookup::Done(v.map(Some))
 }
 
@@ -743,6 +780,7 @@ fn load_adapter(
         ))
     };
     // Stamp before the read, as for the bundle.
+    let taken = std::time::SystemTime::now();
     let stamp = stamp_of(path)
         .map_err(AdapterMiss::Unreadable)?
         .ok_or_else(gone)?;
@@ -760,15 +798,20 @@ fn load_adapter(
         return Err(AdapterMiss::Mismatch);
     }
     let bytes = Bytes::from(raw);
-    cache_adapter(
-        app,
-        CachedAdapter {
-            sha: *want,
-            path: path.to_path_buf(),
-            stamp,
-            bytes: bytes.clone(),
-        },
-    );
+    if stamp.settled(taken, app.racy_grace) {
+        cache_adapter(
+            app,
+            CachedAdapter {
+                sha: *want,
+                path: path.to_path_buf(),
+                stamp,
+                bytes: bytes.clone(),
+            },
+        );
+    } else {
+        // Racy: served after the full check above, never kept.
+        app.adapters.lock().retain(|c| c.path != path);
+    }
     Ok(Some(bytes))
 }
 
@@ -895,13 +938,30 @@ async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>
     r
 }
 
+/// How long after its last change a file's stamp is trusted for caching (the racy-stamp rule, as
+/// git uses for its index): file times come from a coarse clock, one kernel tick on Linux, so two
+/// same-size in-place writes inside one tick leave the same stamp. A file changed within this
+/// grace of the moment it was stamped is served after a full check but never cached.
+pub const DEFAULT_RACY_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn new_app(
     coord: Arc<Coordinator>,
     catalog: Arc<Catalog>,
     signer: Arc<OperatorSigner>,
     rounds: Option<PathBuf>,
 ) -> Shared {
+    new_app_with_grace(coord, catalog, signer, rounds, DEFAULT_RACY_GRACE)
+}
+
+fn new_app_with_grace(
+    coord: Arc<Coordinator>,
+    catalog: Arc<Catalog>,
+    signer: Arc<OperatorSigner>,
+    rounds: Option<PathBuf>,
+    racy_grace: std::time::Duration,
+) -> Shared {
     Arc::new(CatalogApp {
+        racy_grace,
         coord,
         catalog,
         signer,
