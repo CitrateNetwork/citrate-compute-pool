@@ -504,6 +504,36 @@ pub fn load_operator(
     OperatorSigner::new(wallet, declared)
 }
 
+/// The environment variable `op run` fills with the operator's raw key (L8-WP25, the lead's
+/// 2026-11-29 destination decision: `citrate-fl-coordinator.service` under `op run`). It is an
+/// alternative to the keystore and passphrase file, never in addition to them.
+pub const OPERATOR_KEY_ENV: &str = "CITRATE_COORDINATOR_OPERATOR_KEY";
+
+/// Read `name` once, trimmed, and remove it from this process's environment, so no later reader
+/// and no child process sees it. `None` when unset or blank.
+///
+/// Call it before any other thread starts: the coordinator's `main` takes the key before it
+/// builds the async runtime. Removing a variable rewrites the environment list only; the bytes
+/// `exec` placed in the initial environment block stay readable through `/proc/<pid>/environ` by
+/// root and by this service's own user, which is why the deploy runs it as a dedicated user on a
+/// host with nothing else on it (`deploy/coordinator/FL_COORDINATOR_DEPLOY.md`).
+pub fn take_secret_env(name: &str) -> Option<zeroize::Zeroizing<String>> {
+    let raw = zeroize::Zeroizing::new(std::env::var(name).ok()?);
+    std::env::remove_var(name);
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+/// The operator signer from a raw `0x` + 64 hex key, refused unless its address is `declared`.
+pub fn operator_from_raw_key(
+    key: zeroize::Zeroizing<String>,
+    declared: &str,
+) -> Result<OperatorSigner, String> {
+    let declared = parse_address(declared).ok_or("the operator address is not 0x + 40 hex")?;
+    let wallet = Wallet::from_hex(&key).map_err(|e| e.to_string())?;
+    OperatorSigner::new(wallet, declared)
+}
+
 /// Per-round counts for the detail route.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -745,3 +745,33 @@ fn terms_urls_follow_the_shared_vector() {
         assert_eq!(valid_terms_url(u), *ok, "{u:?}");
     }
 }
+
+// ---- L8-WP25: the operator key from `op run` (owner decision 2026-11-29) ----
+
+#[test]
+fn a_raw_operator_key_must_have_the_declared_address() {
+    let key = zeroize::Zeroizing::new(format!("0x{:064x}", 0x7001));
+    let addr = Wallet::from_hex(&format!("{:064x}", 0x7001)).expect("wallet").address();
+    let s = operator_from_raw_key(key.clone(), &format!("{addr:?}")).expect("matching address");
+    assert_eq!(s.address(), addr);
+    assert!(
+        operator_from_raw_key(key.clone(), "0x0000000000000000000000000000000000000001").is_err(),
+        "a key for another address refuses the boot"
+    );
+    assert!(operator_from_raw_key(zeroize::Zeroizing::new("0x1234".into()), &format!("{addr:?}")).is_err());
+    assert!(operator_from_raw_key(key, "not an address").is_err());
+}
+
+#[test]
+fn the_operator_key_env_is_taken_once_and_removed() {
+    // A name only this test uses, so no other test reads it concurrently.
+    const NAME: &str = "CITRATE_TEST_TAKE_SECRET_ENV_7001";
+    std::env::set_var(NAME, "  0xabc  ");
+    let v = take_secret_env(NAME).expect("set");
+    assert_eq!(v.as_str(), "0xabc", "trimmed");
+    assert!(std::env::var_os(NAME).is_none(), "removed from the environment");
+    assert!(take_secret_env(NAME).is_none(), "taken only once");
+    std::env::set_var(NAME, "   ");
+    assert!(take_secret_env(NAME).is_none(), "blank is unset");
+    assert!(std::env::var_os(NAME).is_none());
+}

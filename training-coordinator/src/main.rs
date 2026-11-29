@@ -57,8 +57,20 @@ use citrate_training_coordinator::job::JobSpec;
 use citrate_training_coordinator::state::Policy;
 use citrate_training_coordinator::store::Store;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // L8-WP25: under `op run` the operator key arrives in the environment. Take it and remove it
+    // before the async runtime starts any thread, so no other thread can read the environment
+    // while it changes and nothing started later inherits the key.
+    let operator_key = citrate_training_coordinator::fl_catalog::take_secret_env(
+        citrate_training_coordinator::fl_catalog::OPERATOR_KEY_ENV,
+    );
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(operator_key))
+}
+
+async fn run(operator_key: Option<zeroize::Zeroizing<String>>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -116,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = router(coord.clone());
     let delta_dir = std::env::var("CITRATE_COORDINATOR_FL_DELTA_DIR").ok();
-    if let Some(catalog) = catalog_from_env(&coord, delta_dir.as_deref())? {
+    if let Some(catalog) = catalog_from_env(&coord, delta_dir.as_deref(), operator_key)? {
         app = app.merge(catalog);
     }
     if let Some(dir) = delta_dir {
@@ -150,13 +162,16 @@ async fn main() -> anyhow::Result<()> {
 fn catalog_from_env(
     coord: &Arc<Coordinator>,
     delta_dir: Option<&str>,
+    operator_key: Option<zeroize::Zeroizing<String>>,
 ) -> anyhow::Result<Option<axum::Router>> {
     use citrate_training_coordinator::fl_catalog;
     let Ok(rounds_file) = std::env::var("CITRATE_COORDINATOR_FL_ROUNDS") else {
-        if std::env::var_os("CITRATE_COORDINATOR_OPERATOR_KEYSTORE").is_some() {
+        if operator_key.is_some()
+            || std::env::var_os("CITRATE_COORDINATOR_OPERATOR_KEYSTORE").is_some()
+        {
             tracing::warn!(
-                "CITRATE_COORDINATOR_OPERATOR_KEYSTORE is set but CITRATE_COORDINATOR_FL_ROUNDS \
-                 is not: the round catalogue is off and the key is not loaded"
+                "an operator key is configured but CITRATE_COORDINATOR_FL_ROUNDS is not: the \
+                 round catalogue is off and the key is not loaded"
             );
         }
         return Ok(None);
@@ -166,17 +181,29 @@ fn catalog_from_env(
             anyhow::anyhow!("CITRATE_COORDINATOR_FL_ROUNDS is set, so {k} is required")
         })
     };
-    let keystore = need("CITRATE_COORDINATOR_OPERATOR_KEYSTORE")?;
-    let pass_file = need("CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE")?;
     let declared = need("CITRATE_COORDINATOR_OPERATOR_ADDRESS")?;
     // Signed into every catalogue body (core refuses a list for another chain).
     let chain_id = fl_catalog::parse_chain_id(&need("CITRATE_COORDINATOR_CHAIN_ID")?)
         .map_err(|e| anyhow::anyhow!("CITRATE_COORDINATOR_CHAIN_ID: {e}"))?;
-    let signer = fl_catalog::load_operator(
-        std::path::Path::new(&keystore),
-        std::path::Path::new(&pass_file),
-        &declared,
-    )
+    let keystore_set = std::env::var_os("CITRATE_COORDINATOR_OPERATOR_KEYSTORE").is_some()
+        || std::env::var_os("CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE").is_some();
+    let signer = match operator_key {
+        // One source of the key, never two: a stray keystore beside an op-run key is a mistake.
+        Some(_) if keystore_set => anyhow::bail!(
+            "{} and a keystore are both configured; use one",
+            fl_catalog::OPERATOR_KEY_ENV
+        ),
+        Some(key) => fl_catalog::operator_from_raw_key(key, &declared),
+        None => {
+            let keystore = need("CITRATE_COORDINATOR_OPERATOR_KEYSTORE")?;
+            let pass_file = need("CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE")?;
+            fl_catalog::load_operator(
+                std::path::Path::new(&keystore),
+                std::path::Path::new(&pass_file),
+                &declared,
+            )
+        }
+    }
     .map_err(|e| anyhow::anyhow!("operator key: {e}"))?;
     let metas = fl_catalog::load_round_file(std::path::Path::new(&rounds_file))
         .map_err(|e| anyhow::anyhow!("{rounds_file}: {e}"))?;
