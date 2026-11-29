@@ -29,6 +29,7 @@ Environment=RUST_LOG=info
 #Environment=CITRATE_COORDINATOR_FL_ROUNDS=/var/lib/citrate-coordinator/rounds.json
 #Environment=CITRATE_COORDINATOR_OPERATOR_KEYSTORE=/etc/citrate-coordinator/operator.keystore.json
 #Environment=CITRATE_COORDINATOR_OPERATOR_ADDRESS=0x...
+#Environment=CITRATE_COORDINATOR_CHAIN_ID=<the network profile's chain id>
 #LoadCredential=operator-passphrase:/etc/citrate-coordinator/operator.passphrase
 #Environment=CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE=%d/operator-passphrase
 

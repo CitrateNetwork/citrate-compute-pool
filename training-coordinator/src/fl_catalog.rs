@@ -98,19 +98,49 @@ pub struct RoundMeta {
     pub opens_at: u64,
     /// Unix seconds.
     pub closes_at: u64,
+    /// The round's published terms, once the owner publishes them; absent or
+    /// `null` until then (core shows "terms not published yet").
     #[serde(default)]
     pub terms: Option<RoundTerms>,
 }
 
+/// A hash-pinned reference to a round's published terms document. The
+/// catalogue never carries the terms themselves: no amount, schedule or pool
+/// is in this repo or on this wire, only where the document is and the
+/// SHA-256 a reader checks it against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoundTerms {
+    /// `https://` only, no credentials, at most [`MAX_TERMS_URL`] bytes.
     pub url: String,
+    /// `0x` + 64 hex (served lowercase).
     pub sha256: String,
 }
 
-pub fn parse_chain_id(_s: &str) -> Result<u64, String> {
-    Err("red".into())
+/// Longest terms URL accepted.
+pub const MAX_TERMS_URL: usize = 512;
+
+fn valid_terms_url(u: &str) -> bool {
+    let Some(rest) = u.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    u.len() <= MAX_TERMS_URL
+        && !host.is_empty()
+        && !host.contains('@')
+        && u.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Parse `CITRATE_COORDINATOR_CHAIN_ID`: a positive decimal integer, nothing
+/// else (no sign, hex, exponent or spaces).
+pub fn parse_chain_id(s: &str) -> Result<u64, String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("the chain id must be a positive decimal integer".into());
+    }
+    match s.parse::<u64>() {
+        Ok(0) | Err(_) => Err("the chain id must be a positive decimal integer".into()),
+        Ok(n) => Ok(n),
+    }
 }
 
 /// A catalogue entry (lane L8 §3.1 `RoundCatalogEntry`).
@@ -132,6 +162,8 @@ pub struct RoundCatalogEntry {
     pub frl_cluster_id: String,
     pub ordinal: u64,
     pub config_hash: String,
+    /// Always on the wire: `null` until the owner publishes the terms.
+    pub terms: Option<RoundTerms>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -207,6 +239,23 @@ impl Catalog {
                 (_, Some(_)) => return Err(bad("only a group round carries a groupHash")),
                 (_, None) => None,
             };
+            let terms = match &m.terms {
+                None => None,
+                Some(t) => {
+                    if !valid_terms_url(&t.url) {
+                        return Err(bad(
+                            "terms.url must be an https URL with a host, no credentials, \
+                             no spaces, at most 512 bytes",
+                        ));
+                    }
+                    let sha = parse_b32(&t.sha256)
+                        .ok_or_else(|| bad("terms.sha256 is not 0x + 64 hex"))?;
+                    Some(RoundTerms {
+                        url: t.url.clone(),
+                        sha256: hex0x(&sha),
+                    })
+                }
+            };
             let mut found: Option<(LoraDeltaPayload, u64)> = None;
             for rec in state.jobs.values() {
                 let Ok(p) = serde_json::from_value::<LoraDeltaPayload>(rec.spec.payload.clone())
@@ -259,6 +308,7 @@ impl Catalog {
                     frl_cluster_id: hex0x(&cfg.cluster_id),
                     ordinal: p.ordinal,
                     config_hash: hex0x(&cfg.config_hash()),
+                    terms,
                 },
             );
         }
@@ -540,6 +590,9 @@ pub fn load_published(
 }
 
 struct CatalogApp {
+    /// The chain this coordinator serves, signed into every body so a list or
+    /// detail for one network never verifies as another's.
+    chain_id: u64,
     coord: Arc<Coordinator>,
     catalog: Arc<Catalog>,
     signer: Arc<OperatorSigner>,
@@ -803,7 +856,12 @@ async fn list(AxumState(app): AxumState<Shared>) -> Response {
     let rounds: Vec<&RoundCatalogEntry> = app.catalog.entries();
     signed(
         &app,
-        serde_json::json!({"v": CATALOG_VERSION, "rounds": rounds, "issuedAt": unix_now()}),
+        serde_json::json!({
+            "v": CATALOG_VERSION,
+            "chainId": app.chain_id,
+            "rounds": rounds,
+            "issuedAt": unix_now(),
+        }),
     )
 }
 
@@ -823,7 +881,13 @@ async fn detail(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>)
     }
     signed(
         &app,
-        serde_json::json!({"v": CATALOG_VERSION, "round": entry, "counts": counts, "issuedAt": now}),
+        serde_json::json!({
+            "v": CATALOG_VERSION,
+            "chainId": app.chain_id,
+            "round": entry,
+            "counts": counts,
+            "issuedAt": now,
+        }),
     )
 }
 
@@ -913,8 +977,10 @@ fn new_app(
     catalog: Arc<Catalog>,
     signer: Arc<OperatorSigner>,
     rounds: Option<PathBuf>,
+    chain_id: u64,
 ) -> Shared {
     Arc::new(CatalogApp {
+        chain_id,
         coord,
         catalog,
         signer,
@@ -935,10 +1001,10 @@ pub fn catalog_router(
     catalog: Arc<Catalog>,
     signer: Arc<OperatorSigner>,
     rounds: Option<PathBuf>,
-    _chain_id: u64,
+    chain_id: u64,
 ) -> Router {
     let with_adapter = rounds.is_some();
-    let app = new_app(coord, catalog, signer, rounds);
+    let app = new_app(coord, catalog, signer, rounds, chain_id);
     let mut r = Router::new()
         .route("/v1/rounds", get(list))
         .route("/v1/rounds/:id", get(detail));

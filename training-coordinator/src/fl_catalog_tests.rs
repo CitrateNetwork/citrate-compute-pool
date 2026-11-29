@@ -111,6 +111,7 @@ fn the_entry_joins_the_round_file_with_the_job_state() {
             "ordinal",
             "roundId",
             "startAdapterSha256",
+            "terms",
             "title",
         ]
     );
@@ -200,7 +201,7 @@ fn cold_app(name: &str) -> (Shared, B32, RoundCatalogEntry, PathBuf) {
     let key = cfg.round_id(7);
     std::fs::create_dir_all(round_dir(&rounds, &key)).expect("round dir");
     let entry = catalog.get(&key).expect("entry").clone();
-    let app = new_app(coord, catalog, signer, Some(rounds.clone()));
+    let app = new_app(coord, catalog, signer, Some(rounds.clone()), 40204);
     (app, key, entry, round_dir(&rounds, &key).join("bundle.json"))
 }
 
