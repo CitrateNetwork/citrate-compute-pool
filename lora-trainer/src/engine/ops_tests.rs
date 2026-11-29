@@ -30,7 +30,10 @@ fn check_grad(x: &[f32], analytic: &[f32], loss: impl Fn(&[f32]) -> f64, what: &
 }
 
 fn dot(a: &[f32], c: &[f32]) -> f64 {
-    a.iter().zip(c).map(|(a, c)| f64::from(*a) * f64::from(*c)).sum()
+    a.iter()
+        .zip(c)
+        .map(|(a, c)| f64::from(*a) * f64::from(*c))
+        .sum()
 }
 
 #[test]
@@ -48,12 +51,22 @@ fn rms_norm_matches_a_worked_row_and_its_gradient() {
     let c = rng.vec(tokens * d);
     let (_, inv) = rms_norm_forward(&x, &w, 1e-6, tokens).expect("forward");
     let dx = rms_norm_backward(&x, &w, &inv, &c, tokens).expect("backward");
-    check_grad(&x, &dx, |x| dot(&rms_norm_forward(x, &w, 1e-6, tokens).expect("f").0, &c), "rms dx");
+    check_grad(
+        &x,
+        &dx,
+        |x| dot(&rms_norm_forward(x, &w, 1e-6, tokens).expect("f").0, &c),
+        "rms dx",
+    );
 }
 
 #[test]
 fn gelu_tanh_matches_reference_values() {
-    for (x, want) in [(1.0f32, 0.841_191_990_608_276_8), (-1.0, -0.158_808_009_391_723_3), (2.0, 1.954_597_694_087_775), (0.0, 0.0)] {
+    for (x, want) in [
+        (1.0f32, 0.841_191_990_608_276_8),
+        (-1.0, -0.158_808_009_391_723_3),
+        (2.0, 1.954_597_694_087_775),
+        (0.0, 0.0),
+    ] {
         assert!((f64::from(gelu_tanh(x)) - want).abs() < 1e-6, "gelu({x})");
     }
 }
@@ -64,8 +77,18 @@ fn geglu_gradients_check() {
     let n = 24;
     let (gate, up, c) = (rng.vec(n), rng.vec(n), rng.vec(n));
     let (dgate, dup) = geglu_backward(&gate, &up, &c).expect("backward");
-    check_grad(&gate, &dgate, |g| dot(&geglu_forward(g, &up).expect("f"), &c), "geglu dgate");
-    check_grad(&up, &dup, |u| dot(&geglu_forward(&gate, u).expect("f"), &c), "geglu dup");
+    check_grad(
+        &gate,
+        &dgate,
+        |g| dot(&geglu_forward(g, &up).expect("f"), &c),
+        "geglu dgate",
+    );
+    check_grad(
+        &up,
+        &dup,
+        |u| dot(&geglu_forward(&gate, u).expect("f"), &c),
+        "geglu dup",
+    );
 }
 
 #[test]
@@ -78,8 +101,16 @@ fn softcap_is_bounded_and_its_gradient_checks() {
     let z: Vec<f32> = rng.vec(16).iter().map(|v| v * 60.0).collect();
     let c = rng.vec(16);
     let dz = softcap_backward(&z, 30.0, &c).expect("backward");
-    check_grad(&z, &dz, |z| dot(&softcap_forward(z, 30.0).expect("f"), &c), "softcap dz");
-    assert!(softcap_forward(&[1.0], 0.0).is_err(), "cap must be positive");
+    check_grad(
+        &z,
+        &dz,
+        |z| dot(&softcap_forward(z, 30.0).expect("f"), &c),
+        "softcap dz",
+    );
+    assert!(
+        softcap_forward(&[1.0], 0.0).is_err(),
+        "cap must be positive"
+    );
 }
 
 #[test]
@@ -96,16 +127,27 @@ fn cross_entropy_is_stable_and_its_gradient_checks() {
     let mut rng = Rng(13);
     let z: Vec<f32> = rng.vec(32).iter().map(|v| v * 4.0).collect();
     let (_, dz) = cross_entropy_row(&z, 17).expect("row");
-    check_grad(&z, &dz, |z| cross_entropy_row(z, 17).expect("row").0, "ce dz");
+    check_grad(
+        &z,
+        &dz,
+        |z| cross_entropy_row(z, 17).expect("row").0,
+        "ce dz",
+    );
     assert!(cross_entropy_row(&z, 32).is_err(), "target out of range");
     assert!(cross_entropy_row(&[], 0).is_err(), "empty row");
-    assert!(matches!(cross_entropy_row(&[f32::NAN, 0.0], 0), Err(EngineError::NonFinite(_))));
+    assert!(matches!(
+        cross_entropy_row(&[f32::NAN, 0.0], 0),
+        Err(EngineError::NonFinite(_))
+    ));
 }
 
 #[test]
 fn shapes_are_checked() {
     assert!(rms_norm_forward(&[1.0; 7], &[1.0; 4], 1e-6, 2).is_err());
-    assert!(rms_norm_forward(&[1.0; 8], &[1.0; 4], -1.0, 2).is_err(), "negative eps");
+    assert!(
+        rms_norm_forward(&[1.0; 8], &[1.0; 4], -1.0, 2).is_err(),
+        "negative eps"
+    );
     assert!(rms_norm_backward(&[1.0; 8], &[1.0; 4], &[1.0; 1], &[0.0; 8], 2).is_err());
     assert!(geglu_forward(&[1.0; 3], &[1.0; 4]).is_err());
     assert!(geglu_backward(&[1.0; 4], &[1.0; 4], &[1.0; 3]).is_err());
