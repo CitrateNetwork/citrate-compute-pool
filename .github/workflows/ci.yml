@@ -24,7 +24,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          toolchain: "1.96.0" # rust-toolchain.toml channel (check-dalek-avx512.py)
           components: clippy,rustfmt
 
       - name: Install system deps
@@ -59,7 +59,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          toolchain: "1.96.0" # rust-toolchain.toml channel (check-dalek-avx512.py)
 
       - name: cargo test (citrate-lora-trainer)
         env:

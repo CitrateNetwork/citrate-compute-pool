@@ -58,7 +58,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          toolchain: "1.96.0" # rust-toolchain.toml channel (check-dalek-avx512.py)
           targets: ${{ matrix.target }}
 
       - name: Install system dependencies (Linux)
@@ -145,7 +145,7 @@ jobs:
           ref: ${{ github.event.inputs.release_tag || github.ref }}
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          toolchain: stable
+          toolchain: "1.96.0" # rust-toolchain.toml channel (check-dalek-avx512.py)
       - run: cargo install --locked cargo-cyclonedx
       - run: cargo cyclonedx --format json --override-filename citrate-compute-pool-sbom
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
