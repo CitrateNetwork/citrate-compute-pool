@@ -504,6 +504,20 @@ pub fn load_operator(
     OperatorSigner::new(wallet, declared)
 }
 
+/// The environment variable `op run` fills with the operator's raw key (L8-WP25 RED skeleton).
+pub const OPERATOR_KEY_ENV: &str = "CITRATE_COORDINATOR_OPERATOR_KEY";
+
+pub fn take_secret_env(_name: &str) -> Option<zeroize::Zeroizing<String>> {
+    None
+}
+
+pub fn operator_from_raw_key(
+    _key: zeroize::Zeroizing<String>,
+    _declared: &str,
+) -> Result<OperatorSigner, String> {
+    Err("red".into())
+}
+
 /// Per-round counts for the detail route.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
