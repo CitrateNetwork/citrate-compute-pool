@@ -30,6 +30,10 @@ pub enum EngineError {
     Quant(#[from] QuantError),
     #[error("{0}")]
     Shape(String),
+    #[error("a non-finite value in {0}; the run stops without writing an adapter")]
+    NonFinite(&'static str),
+    #[error("the run reached its deadline")]
+    Timeout,
 }
 
 fn shape(msg: impl Into<String>) -> EngineError {
@@ -158,6 +162,21 @@ impl<'w> LoraLinear<'w> {
                 f64::from(alpha) / rank as f64
             },
         })
+    }
+
+    /// `A` (`rank x cols`), as trained so far.
+    pub fn a(&self) -> &[f32] {
+        &self.a
+    }
+
+    /// `B` (`rows x rank`), as trained so far.
+    pub fn b(&self) -> &[f32] {
+        &self.b
+    }
+
+    /// `A` and `B` for an optimizer step. Their lengths are fixed at construction.
+    pub fn params_mut(&mut self) -> (&mut [f32], &mut [f32]) {
+        (&mut self.a, &mut self.b)
     }
 
     pub fn zero_grads(&self) -> LoraGrads {
