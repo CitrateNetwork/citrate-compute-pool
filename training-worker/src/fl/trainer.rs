@@ -204,14 +204,24 @@ impl LoraTrainer for CommandTrainer {
 mod tests {
     use super::*;
 
+    /// The stand-in trainer script, written by a `/bin/sh` child that exits before the script
+    /// runs. Written from this process, the script's write descriptor would be inherited by any
+    /// child another test thread forks during the write, and running the script while that
+    /// descriptor is open fails with ETXTBSY (the flake core #1086 fixed the same way).
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).expect("dir");
         let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
-        let mut perm = std::fs::metadata(&p).expect("meta").permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod");
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .arg(format!("#!/bin/sh\n{body}\n"))
+            .arg(&p)
+            .status()
+            .expect("sh");
+        assert!(status.success(), "writing {} failed", p.display());
         p
     }
 
@@ -302,10 +312,8 @@ mod tests {
         let dir = tmp("noout");
         let p = script(&dir, "t.sh", "exit 0");
         let t = CommandTrainer::new(&p, Duration::from_secs(30)).expect("trainer");
-        assert!(matches!(
-            t.train(&req(&dir)).await,
-            Err(TrainError::NoOutput(_))
-        ));
+        let got = t.train(&req(&dir)).await;
+        assert!(matches!(got, Err(TrainError::NoOutput(_))), "{got:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -316,7 +324,8 @@ mod tests {
         let t = CommandTrainer::new(&p, Duration::from_secs(30)).expect("trainer");
         let r = req(&dir);
         std::fs::write(&r.out, b"old").expect("stale");
-        assert!(matches!(t.train(&r).await, Err(TrainError::NoOutput(_))));
+        let got = t.train(&r).await;
+        assert!(matches!(got, Err(TrainError::NoOutput(_))), "{got:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -325,10 +334,8 @@ mod tests {
         let dir = tmp("hang");
         let p = script(&dir, "t.sh", "sleep 30");
         let t = CommandTrainer::new(&p, Duration::from_millis(300)).expect("trainer");
-        assert!(matches!(
-            t.train(&req(&dir)).await,
-            Err(TrainError::Timeout(_))
-        ));
+        let got = t.train(&req(&dir)).await;
+        assert!(matches!(got, Err(TrainError::Timeout(_))), "{got:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
