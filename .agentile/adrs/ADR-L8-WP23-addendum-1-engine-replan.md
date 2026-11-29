@@ -2,16 +2,18 @@
 created: 2026-11-29T16:50:00Z
 branch: feat/v60-l8-wp23b-trainer-replan
 author: Larry Klosowski + Claude Opus 5.5 (L8 lane leader)
-status: accepted
+status: proposed
 wp: L8-WP23b, WP23c, WP23d (AR-E11.2, RT-4)
-amends: .agentile/adrs/ADR-L8-WP23-lora-trainer.md (section "Consequences and the split")
+amends: .agentile/adrs/ADR-L8-WP23-lora-trainer.md (Decision 3 "The engine is built on candle" and its design notes; section "Consequences and the split")
 ---
 
 # ADR-L8-WP23 addendum 1: the engine re-plan
 
 The WP23 ADR left the engine split (WP23b, WP23c, WP23d) for the lane leader to re-plan before
 any of it started. This addendum is that re-plan. The spike, the verdict ("neither candidate is
-pinned as is") and the probe-first rule stand unchanged.
+pinned as is") and the probe-first rule stand unchanged. This addendum replaces Decision 3 (the
+engine is built on candle) with point 1 below, and the split table with the one below. It is
+`proposed`, like the ADR it amends, until the lane's G8 review accepts both.
 
 ## What changes
 
@@ -34,9 +36,11 @@ pinned as is") and the probe-first rule stand unchanged.
      the lock, or `=0.11.0`) and its supply-chain review are decided there, with numbers.
 2. **The base model is read from its GGUF blocks, one row at a time.** The engine dequantizes a
    row of a frozen weight (Q4_0, Q8_0, F16, BF16, F32 for E4B's tensor types) when it needs it
-   and never keeps a dequantized matrix, so the 4.59 GB in memory estimate holds.
-3. **The slices are smaller.** Each is one PR under about 400 lines (09 section 9), red tests
-   first.
+   and never keeps a dequantized matrix (the ADR's design said one block at a time; a row is the
+   unit the matmul loops use). Dequantization then adds no more than one row per op to the
+   4.59 GB base-weight estimate, to be measured in WP23c2.
+3. **The slices are smaller.** Each is one PR of about 400 lines or less excluding tests (09
+   section 9), red tests first.
 
 ## The slices
 

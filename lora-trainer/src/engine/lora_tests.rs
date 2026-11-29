@@ -103,7 +103,8 @@ fn lora_b_zero_is_base_only() {
 }
 
 /// `loss = sum(y * c)`, so `dL/dy = c`. The loss is linear in x, in A and in B one at a time,
-/// so a central difference is exact up to rounding and a loose tolerance is a strong check.
+/// so a central difference is exact up to rounding. The tolerance is about 7 times the worst
+/// rounding error seen; a gradient off by 1% fails it.
 fn loss(l: &LoraLinear<'_>, x: &[f32], c: &[f32]) -> f64 {
     let y = l.forward(x, TOKENS).expect("forward");
     y.iter().zip(c).map(|(y, c)| f64::from(*y) * f64::from(*c)).sum()
@@ -111,7 +112,7 @@ fn loss(l: &LoraLinear<'_>, x: &[f32], c: &[f32]) -> f64 {
 
 fn check_close(analytic: f32, numeric: f64, what: &str) {
     assert!(
-        (f64::from(analytic) - numeric).abs() < 2e-2 * (1.0 + numeric.abs()),
+        (f64::from(analytic) - numeric).abs() < 1e-3 * (1.0 + numeric.abs()),
         "{what}: analytic {analytic} vs finite difference {numeric}"
     );
 }
@@ -134,14 +135,14 @@ fn finite_difference_checks_dx_da_db() {
         let dx = l.backward(&x, &c, TOKENS, &mut g).expect("backward");
         let h = 1.0 / 64.0;
 
-        for i in (0..x.len()).step_by(7) {
+        for i in 0..x.len() {
             let (mut xp, mut xm) = (x.clone(), x.clone());
             xp[i] += h;
             xm[i] -= h;
             let n = (loss(&l, &xp, &c) - loss(&l, &xm, &c)) / (2.0 * f64::from(h));
             check_close(dx[i], n, &format!("dx[{i}]"));
         }
-        for i in (0..a.len()).step_by(5) {
+        for i in 0..a.len() {
             let (mut ap, mut am) = (a.clone(), a.clone());
             ap[i] += h;
             am[i] -= h;
@@ -218,4 +219,65 @@ fn frozen_weight_byte_length_must_match() {
     let mut out = [0f32; 64];
     assert!(w.row(2, &mut out).is_err(), "row past the end");
     assert!(w.row(0, &mut out[..63]).is_err(), "short destination");
+}
+
+#[test]
+fn alpha_zero_scales_by_one_as_llama_cpp() {
+    let (w, a, b, x) = layer(GGML_TYPE_Q8_0, 21);
+    let zero = LoraLinear::new(&w, a.clone(), b.clone(), RANK, 0.0).expect("alpha 0");
+    let rank = LoraLinear::new(&w, a, b, RANK, RANK as f32).expect("alpha = rank");
+    assert_eq!(zero.forward(&x, TOKENS).expect("forward"), rank.forward(&x, TOKENS).expect("forward"));
+}
+
+/// The layout comes from the adapter file, not from this module's own indexing: an adapter
+/// written with llama.cpp's shapes (`lora_a` ne [cols, rank], `lora_b` ne [rank, rows]) and read
+/// back through the shared GGUF reader gives `y = s B (A x)` worked by hand.
+#[test]
+fn adapter_file_layout_drives_the_layer() {
+    use crate::gguf::{encode_f32, Adapter, OutTensor, Value};
+    let (cols, rows) = (2usize, 3usize);
+    let kv = vec![
+        ("general.architecture".to_string(), Value::Str("gemma4".into())),
+        ("general.type".to_string(), Value::Str("adapter".into())),
+        ("adapter.type".to_string(), Value::Str("lora".into())),
+        ("adapter.lora.alpha".to_string(), Value::F32(2.0)),
+    ];
+    let bytes = encode_f32(
+        &kv,
+        &[
+            OutTensor { name: "blk.0.attn_q.weight.lora_a", dims: &[2, 1], values: &[1.0, 2.0] },
+            OutTensor { name: "blk.0.attn_q.weight.lora_b", dims: &[1, 3], values: &[1.0, 10.0, 100.0] },
+        ],
+    )
+    .expect("encode");
+    let dir = std::env::temp_dir().join(format!("fl-engine-layout-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let p = dir.join("adapter.gguf");
+    std::fs::write(&p, bytes).expect("write");
+    let ad = Adapter::load(&p).expect("load");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    let ta = &ad.header.tensors[0];
+    let tb = &ad.header.tensors[1];
+    let rank = ta.dims[1] as usize;
+    assert_eq!((ta.dims[0] as usize, tb.dims[0] as usize, tb.dims[1] as usize), (cols, rank, rows));
+    let w = FrozenWeight::new(GGML_TYPE_F32, cols, rows, vec![0; cols * rows * 4]).expect("zero base");
+    let l = LoraLinear::new(&w, ad.values[0].clone(), ad.values[1].clone(), rank, 2.0).expect("layer");
+    // A x = 1*3 + 2*5 = 13; s = alpha / rank = 2; y = 2 * 13 * [1, 10, 100].
+    assert_eq!(l.forward(&[3.0, 5.0], 1).expect("forward"), vec![26.0, 260.0, 2600.0]);
+}
+
+/// A pinned result: a change to the reduction order or the accumulator type changes these bits,
+/// which a run-to-run comparison in one process cannot see. The same bits are expected on Linux
+/// x86 and macOS arm64 (IEEE f32/f64 arithmetic, no fused multiply-add, no libm call).
+#[test]
+fn forward_and_backward_golden_bits() {
+    let (w, a, b, x) = layer(GGML_TYPE_Q4_0, 11);
+    let l = LoraLinear::new(&w, a, b, RANK, 16.0).expect("layer");
+    let y = l.forward(&x, TOKENS).expect("forward");
+    let mut g = l.zero_grads();
+    let dx = l.backward(&x, &y, TOKENS, &mut g).expect("backward");
+    let fold = |v: &[f32]| v.iter().fold(0u64, |h, f| h.rotate_left(5) ^ u64::from(f.to_bits()));
+    assert_eq!((fold(&y), fold(&dx), fold(&g.a), fold(&g.b)),
+        (12989495183612128359, 7249532809469224081, 7113741892448475380, 16410256231492221062)
+    );
 }

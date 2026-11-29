@@ -19,7 +19,7 @@
 //! engine's determinism comes from its loops, not from a library's thread schedule.
 //!
 //! The layer does not police values: a NaN or infinity in `x`, `A` or `B` comes out in `y` and
-//! the gradients. The training loop (WP23b2) checks the loss and the update for finite values
+//! the gradients. The training loop (WP23d2) checks the loss and the update for finite values
 //! and stops the run with a reason instead of writing an adapter.
 
 use crate::engine::quant::{dequantize_row, row_bytes, QuantError};
@@ -150,7 +150,13 @@ impl<'w> LoraLinear<'w> {
             a,
             b,
             rank,
-            scale: f64::from(alpha) / rank as f64,
+            // llama.cpp (`build_lora_mm`): `alpha ? alpha / rank : 1`. An adapter without
+            // `adapter.lora.alpha` reads as alpha 0 and is applied at scale 1, not switched off.
+            scale: if alpha == 0.0 {
+                1.0
+            } else {
+                f64::from(alpha) / rank as f64
+            },
         })
     }
 
