@@ -85,7 +85,7 @@ fn a_non_finite_or_mismatched_gradient_changes_nothing() {
 fn a_zero_lora_a_is_seeded_from_the_round_and_b_is_left_alone() {
     let round = [7u8; 32];
     let mut a = vec![0.0f32; 3 * 8];
-    assert!(seed_lora_a_if_zero(&mut a, &round, 0, 3, 8));
+    assert!(seed_lora_a_if_zero(&mut a, &[0.0; 6], &round, 0, 3, 8));
     assert!(a.iter().any(|v| *v != 0.0));
     let bound = 1.0 / (8f32).sqrt();
     assert!(
@@ -94,17 +94,17 @@ fn a_zero_lora_a_is_seeded_from_the_round_and_b_is_left_alone() {
     );
     // Same round, same layer: the same values. Another layer or round: different ones.
     let mut again = vec![0.0f32; 24];
-    seed_lora_a_if_zero(&mut again, &round, 0, 3, 8);
+    seed_lora_a_if_zero(&mut again, &[0.0; 6], &round, 0, 3, 8);
     assert_eq!(a, again);
     let mut other_layer = vec![0.0f32; 24];
-    seed_lora_a_if_zero(&mut other_layer, &round, 1, 3, 8);
+    seed_lora_a_if_zero(&mut other_layer, &[0.0; 6], &round, 1, 3, 8);
     assert_ne!(a, other_layer);
     let mut other_round = vec![0.0f32; 24];
-    seed_lora_a_if_zero(&mut other_round, &[8u8; 32], 0, 3, 8);
+    seed_lora_a_if_zero(&mut other_round, &[0.0; 6], &[8u8; 32], 0, 3, 8);
     assert_ne!(a, other_round);
     // A start adapter that already has values keeps them exactly.
     let mut trained = vec![0.25f32; 24];
-    assert!(!seed_lora_a_if_zero(&mut trained, &round, 0, 3, 8));
+    assert!(!seed_lora_a_if_zero(&mut trained, &[0.0; 6], &round, 0, 3, 8));
     assert!(trained.iter().all(|v| *v == 0.25));
 }
 
@@ -116,7 +116,7 @@ fn tiny_run(round: &[u8; 32], deadline: &Deadline) -> Result<(Vec<u32>, Vec<u32>
         .collect();
     let w = FrozenWeight::new(GGML_TYPE_F32, cols, rows, base).expect("base");
     let mut a = vec![0.0f32; rank * cols];
-    seed_lora_a_if_zero(&mut a, round, 0, rank, cols);
+    seed_lora_a_if_zero(&mut a, &vec![0.0; rows * rank], round, 0, rank, cols);
     let mut l = LoraLinear::new(&w, a, vec![0.0; rows * rank], rank, 16.0)?;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|i| ((i as f32) * 0.11).cos())
@@ -160,4 +160,17 @@ fn respects_timeout() {
         Err(EngineError::Timeout)
     ));
     assert!(Deadline::after(Duration::from_secs(60)).check().is_ok());
+}
+
+/// Only a fresh adapter (A and B both zero) is seeded: an A of zeros beside a trained B is the
+/// start adapter's own state and is kept, so a member never trains from a start the round did not
+/// publish.
+#[test]
+fn a_zero_a_beside_a_nonzero_b_is_kept() {
+    let mut a = vec![0.0f32; 3 * 8];
+    let b = vec![0.0f32, 0.5, 0.0, 0.0, 0.0, 0.0];
+    assert!(!seed_lora_a_if_zero(&mut a, &b, &[7u8; 32], 0, 3, 8));
+    assert!(a.iter().all(|v| *v == 0.0));
+    let zero_b = vec![0.0f32; 6];
+    assert!(seed_lora_a_if_zero(&mut a, &zero_b, &[7u8; 32], 0, 3, 8));
 }
