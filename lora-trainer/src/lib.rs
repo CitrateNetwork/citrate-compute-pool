@@ -26,5 +26,6 @@
 //! `fl-trainer` sandbox profile with networking denied.
 
 pub mod contract;
+pub mod engine;
 pub mod gguf;
 pub mod probe;
