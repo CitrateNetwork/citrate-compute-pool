@@ -20,6 +20,17 @@ fn tmpdir(name: &str) -> PathBuf {
     d
 }
 
+/// Two test processes (two checkouts on one build host, or two `cargo test` runs) share the
+/// system temp folder, so a fixed name lets one process delete or overwrite the other's files.
+#[test]
+fn tmpdir_names_never_collide_across_processes_or_calls() {
+    let (a, b) = (tmpdir("collide"), tmpdir("collide"));
+    assert_ne!(a, b, "two calls get two folders");
+    let pid = std::process::id().to_string();
+    assert!(a.to_string_lossy().contains(&pid), "the folder names this process: {}", a.display());
+    let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+}
+
 fn runner(name: &str) -> NatJobRunner {
     let d = tmpdir(name);
     NatJobRunner::new(d.join("store"), d.join("scratch"), WorkerAddress::repeat_byte(1))
