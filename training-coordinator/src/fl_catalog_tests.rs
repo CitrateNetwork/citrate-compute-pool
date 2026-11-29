@@ -655,3 +655,33 @@ fn chain_id_is_parsed_strictly() {
         assert!(parse_chain_id(bad).is_err(), "{bad:?}");
     }
 }
+
+/// Shared terms-URL vector (the same list is in citrate-compute-pool fl_catalog_tests.rs and
+/// citrate-core lanes/l8/fl_catalog_tests.rs): `true` is accepted by both sides.
+const TERMS_URL_CASES: &[(&str, bool)] = &[
+    ("https://citrate.ai/rounds/public-1/terms.pdf", true),
+    ("https://terms.citrate.ai/r/1?v=2", true),
+    ("http://citrate.ai/t.pdf", false),
+    ("https://", false),
+    ("https:///t", false),
+    ("https://:443/x", false),
+    ("https://u@citrate.ai/t", false),
+    ("https://user:pw@citrate.ai/t", false),
+    ("https://good.example\\.evil.example/terms", false),
+    ("https://good.example%2F@evil.example/t", false),
+    ("https://citrate.ai/a%20b", false),
+    ("https://citrate.ai:8443/t", false),
+    ("https://citrate.ai:443/t", false),
+    ("https://Citrate.ai/t", false),
+    ("https://citrate.ai", false),
+    ("https://citrate.ai/a b", false),
+    ("https://citrate.ai/t\u{7}", false),
+    ("https://citr\u{e4}te.ai/t", false),
+];
+
+#[test]
+fn terms_urls_follow_the_shared_vector() {
+    for (u, ok) in TERMS_URL_CASES {
+        assert_eq!(valid_terms_url(u), *ok, "{u:?}");
+    }
+}
