@@ -10,6 +10,7 @@
 //! deadline (WP23b2). Nothing here trains a model yet; the probe's verdict stays `NoEngine` until the
 //! training loop lands (WP23d2).
 
+pub mod attn;
 pub mod lora;
 pub mod optim;
 pub mod quant;
