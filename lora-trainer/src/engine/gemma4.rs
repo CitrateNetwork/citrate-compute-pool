@@ -201,6 +201,9 @@ impl Gemma4Config {
             ("per_layer_token_embd.weight".to_string(), vec![n * p, v]),
             ("per_layer_model_proj.weight".to_string(), vec![e, n * p]),
             ("per_layer_proj_norm.weight".to_string(), vec![p]),
+            // Proportional RoPE frequencies for the global blocks only (global head size / 2).
+            // The sliding blocks use plain RoPE and never read this tensor (WP23c2b must not
+            // apply it there).
             ("rope_freqs.weight".to_string(), vec![u(self.head_dim / 2)]),
         ];
         for i in 0..self.n_layer {
@@ -247,7 +250,9 @@ impl Gemma4Config {
                     t.dims
                 )));
             }
-            row_bytes(t.ggml_type, dims[0] as usize).map_err(|e| bad(format!("{name}: {e}")))?;
+            let row = usize::try_from(dims[0])
+                .map_err(|_| bad(format!("{name}: row length {} overflows", dims[0])))?;
+            row_bytes(t.ggml_type, row).map_err(|e| bad(format!("{name}: {e}")))?;
         }
         for i in self.first_shared()..self.n_layer {
             for x in ["attn_k", "attn_v", "attn_k_norm"] {
@@ -265,11 +270,18 @@ impl Gemma4Config {
 
 /// The absolute byte range of a weight tensor of any engine-readable type.
 pub fn weight_range(g: &Gguf, t: &TensorInfo) -> Result<std::ops::Range<u64>, EngineError> {
-    let row = t.dims.first().copied().unwrap_or(0) as usize;
-    let rows: u64 = t.dims.iter().skip(1).product();
-    let bytes = (row_bytes(t.ggml_type, row)? as u64)
-        .checked_mul(rows)
-        .ok_or_else(|| bad(format!("{} overflows", t.name)))?;
+    let overflows = || bad(format!("{} overflows", t.name));
+    // The dims come from the file header: every product and narrowing is checked, so a crafted
+    // header can neither panic here nor wrap to a small extent that passes the file-length check.
+    let row = usize::try_from(t.dims.first().copied().unwrap_or(0)).map_err(|_| overflows())?;
+    let rows = t
+        .dims
+        .iter()
+        .skip(1)
+        .try_fold(1u64, |a, &d| a.checked_mul(d))
+        .ok_or_else(overflows)?;
+    let row_len = u64::try_from(row_bytes(t.ggml_type, row)?).map_err(|_| overflows())?;
+    let bytes = row_len.checked_mul(rows).ok_or_else(overflows)?;
     let start = g
         .data_offset
         .checked_add(t.offset)
