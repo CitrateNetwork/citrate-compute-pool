@@ -224,14 +224,27 @@ entry's `dataClass`, or if a field is out of bounds (title 1 to 120
 characters, `dataClass` 1 to 48 of `a-z 0-9 -` with no `-` at either end, the
 worker's rule, `loraRank` 1 to 256, `opensAt` before `closesAt`).
 
-**The operator key** signs every answer. All three are required with the round
-file; there is no unsigned catalogue and no raw-key fallback:
+**The operator key** signs every answer, and every answer names its chain. All
+four are required with the round file; there is no unsigned catalogue and no
+raw-key fallback:
 
 | Variable | Value |
 |---|---|
 | `CITRATE_COORDINATOR_OPERATOR_KEYSTORE` | Web3 v3 keystore of the operator key |
 | `CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE` | a file holding its passphrase, mode 0400 or 0600 (refused if group or others can read it). Deliver it with systemd `LoadCredential=` and point this at `%d/<name>`, never `Environment=` |
 | `CITRATE_COORDINATOR_OPERATOR_ADDRESS` | the address the key must have; a different key refuses the boot |
+| `CITRATE_COORDINATOR_CHAIN_ID` | the chain this coordinator serves (positive decimal, for example the network profile's chain id); signed into every list and detail as `chainId`, and core refuses a list for another chain |
+
+Use one operator key per network: the chain id binds a list to its network,
+and a separate key keeps a compromise on one network from signing for another.
+
+**Round terms.** A round file entry may carry `terms`, a hash-pinned reference
+to the round's published terms document: `{"url": "https://...", "sha256":
+"0x..."}` (https only, no credentials, at most 512 bytes; any other field
+refuses the boot). Leave it out, or `null`, until the owner publishes the
+terms; core then says the terms are not published yet. The catalogue never
+carries the terms themselves, so no amount, schedule or pool appears in the
+round file, this binary or its answers.
 
 The address is the one the network profile publishes as
 `flCoordinator.operatorAddress`, which core checks every catalogue against.

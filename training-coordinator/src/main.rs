@@ -169,6 +169,9 @@ fn catalog_from_env(
     let keystore = need("CITRATE_COORDINATOR_OPERATOR_KEYSTORE")?;
     let pass_file = need("CITRATE_COORDINATOR_OPERATOR_PASSPHRASE_FILE")?;
     let declared = need("CITRATE_COORDINATOR_OPERATOR_ADDRESS")?;
+    // Signed into every catalogue body (core refuses a list for another chain).
+    let chain_id = fl_catalog::parse_chain_id(&need("CITRATE_COORDINATOR_CHAIN_ID")?)
+        .map_err(|e| anyhow::anyhow!("CITRATE_COORDINATOR_CHAIN_ID: {e}"))?;
     let signer = fl_catalog::load_operator(
         std::path::Path::new(&keystore),
         std::path::Path::new(&pass_file),
@@ -183,6 +186,7 @@ fn catalog_from_env(
     tracing::info!(
         rounds = catalog.len(),
         operator = ?signer.address(),
+        chain_id,
         adapters = published.is_some(),
         "federated round catalogue enabled"
     );
@@ -191,6 +195,7 @@ fn catalog_from_env(
         Arc::new(catalog),
         Arc::new(signer),
         published,
+        chain_id,
     )))
 }
 

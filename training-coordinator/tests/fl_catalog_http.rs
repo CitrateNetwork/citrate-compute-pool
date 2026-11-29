@@ -99,8 +99,12 @@ fn meta(cfg: &RoundConfig, title: &str) -> RoundMeta {
         lora_rank: 16,
         opens_at: 1_800_000_000,
         closes_at: 1_800_086_400,
+        terms: None,
     }
 }
+
+/// The chain the test coordinator serves (r1007's chain id).
+const CHAIN_ID: u64 = 40204;
 
 struct Env {
     coord: Arc<Coordinator>,
@@ -117,6 +121,7 @@ impl Env {
             self.catalog.clone(),
             Arc::new(operator()),
             Some(self.rounds()),
+            CHAIN_ID,
         ))
     }
 
@@ -324,6 +329,7 @@ async fn catalog_signed_by_operator_key() {
     assert_eq!(r.status(), StatusCode::OK);
     let v = body_json(r).await;
     assert_eq!(v["v"], 1);
+    assert_eq!(v["chainId"], CHAIN_ID, "the signed list names its chain");
     assert!(v["issuedAt"].as_u64().is_some_and(|t| t > 1_700_000_000));
     let rounds = v["rounds"].as_array().expect("rounds");
     assert_eq!(rounds.len(), 2);
@@ -366,6 +372,7 @@ async fn catalog_signed_by_operator_key() {
         e.catalog.clone(),
         Arc::new(stranger),
         None,
+        CHAIN_ID,
     ));
     let v = body_json(app.oneshot(get("/v1/rounds")).await.expect("list")).await;
     assert_ne!(recover_envelope(&v), Ok(op));
@@ -554,6 +561,7 @@ async fn adapter_404_before_commit() {
         e.catalog.clone(),
         Arc::new(operator()),
         None,
+        CHAIN_ID,
     ));
     let r = app
         .oneshot(get(&format!("/v1/rounds/{}/adapter", e.id())))
@@ -802,4 +810,25 @@ async fn existing_routes_are_unchanged_with_the_catalogue_merged() {
         .await
         .expect("post");
     assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+/// The detail is signed with its chain too, so a detail served for one network never verifies as
+/// another's (core #1070).
+#[tokio::test]
+async fn detail_is_signed_with_its_chain_id() {
+    let e = env("detail-chain", |_| {});
+    let r = e
+        .app()
+        .oneshot(get(&format!("/v1/rounds/{}", e.id())))
+        .await
+        .expect("detail");
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["chainId"], CHAIN_ID);
+    assert_eq!(v["round"]["terms"], serde_json::Value::Null);
+    assert_eq!(recover_envelope(&v), Ok(operator().address()));
+    // Changing the chain id after signing breaks the signature.
+    let mut t = v.clone();
+    t["chainId"] = serde_json::json!(1);
+    assert_ne!(recover_envelope(&t), Ok(operator().address()));
 }
