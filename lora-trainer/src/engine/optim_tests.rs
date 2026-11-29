@@ -22,7 +22,11 @@ fn adamw_matches_a_worked_example() {
     opt.step(&mut p, &[0.5]).expect("step 1");
     assert!((f64::from(p[0]) - 0.899_000_002).abs() < 1e-7, "{}", p[0]);
     opt.step(&mut p, &[-0.25]).expect("step 2");
-    assert!((f64::from(p[0]) - 0.871_467_298_705_846_4).abs() < 1e-6, "{}", p[0]);
+    assert!(
+        (f64::from(p[0]) - 0.871_467_298_705_846_4).abs() < 1e-6,
+        "{}",
+        p[0]
+    );
     assert_eq!(opt.steps(), 2);
 }
 
@@ -30,11 +34,23 @@ fn adamw_matches_a_worked_example() {
 fn adamw_refuses_bad_hyperparameters() {
     let bad = [
         AdamWConfig { lr: 0.0, ..cfg() },
-        AdamWConfig { lr: f64::NAN, ..cfg() },
-        AdamWConfig { beta1: 1.0, ..cfg() },
-        AdamWConfig { beta2: -0.1, ..cfg() },
+        AdamWConfig {
+            lr: f64::NAN,
+            ..cfg()
+        },
+        AdamWConfig {
+            beta1: 1.0,
+            ..cfg()
+        },
+        AdamWConfig {
+            beta2: -0.1,
+            ..cfg()
+        },
         AdamWConfig { eps: 0.0, ..cfg() },
-        AdamWConfig { weight_decay: -1.0, ..cfg() },
+        AdamWConfig {
+            weight_decay: -1.0,
+            ..cfg()
+        },
     ];
     for c in bad {
         assert!(AdamW::new(4, c).is_err(), "{c:?}");
@@ -48,13 +64,20 @@ fn a_non_finite_or_mismatched_gradient_changes_nothing() {
     let mut opt = AdamW::new(3, cfg()).expect("optimizer");
     let mut p = [1.0f32, 2.0, 3.0];
     for g in [[0.1, f32::NAN, 0.1], [0.1, f32::INFINITY, 0.1]] {
-        assert!(matches!(opt.step(&mut p, &g), Err(EngineError::NonFinite(_))));
+        assert!(matches!(
+            opt.step(&mut p, &g),
+            Err(EngineError::NonFinite(_))
+        ));
     }
     assert!(opt.step(&mut p, &[0.1, 0.1]).is_err(), "short gradient");
-    assert!(opt.step(&mut [1.0, 2.0], &[0.1, 0.1, 0.1]).is_err(), "short parameters");
+    assert!(
+        opt.step(&mut [1.0, 2.0], &[0.1, 0.1, 0.1]).is_err(),
+        "short parameters"
+    );
     assert_eq!(p, [1.0, 2.0, 3.0]);
     assert_eq!(opt.steps(), 0);
-    opt.step(&mut p, &[0.1, 0.1, 0.1]).expect("a good step still works");
+    opt.step(&mut p, &[0.1, 0.1, 0.1])
+        .expect("a good step still works");
     assert_eq!(opt.steps(), 1);
 }
 
@@ -65,7 +88,10 @@ fn a_zero_lora_a_is_seeded_from_the_round_and_b_is_left_alone() {
     assert!(seed_lora_a_if_zero(&mut a, &round, 0, 3, 8));
     assert!(a.iter().any(|v| *v != 0.0));
     let bound = 1.0 / (8f32).sqrt();
-    assert!(a.iter().all(|v| v.abs() <= bound), "Kaiming-uniform bound 1/sqrt(cols)");
+    assert!(
+        a.iter().all(|v| v.abs() <= bound),
+        "Kaiming-uniform bound 1/sqrt(cols)"
+    );
     // Same round, same layer: the same values. Another layer or round: different ones.
     let mut again = vec![0.0f32; 24];
     seed_lora_a_if_zero(&mut again, &round, 0, 3, 8);
@@ -92,7 +118,9 @@ fn tiny_run(round: &[u8; 32], deadline: &Deadline) -> Result<(Vec<u32>, Vec<u32>
     let mut a = vec![0.0f32; rank * cols];
     seed_lora_a_if_zero(&mut a, round, 0, rank, cols);
     let mut l = LoraLinear::new(&w, a, vec![0.0; rows * rank], rank, 16.0)?;
-    let x: Vec<f32> = (0..tokens * cols).map(|i| ((i as f32) * 0.11).cos()).collect();
+    let x: Vec<f32> = (0..tokens * cols)
+        .map(|i| ((i as f32) * 0.11).cos())
+        .collect();
     let target: Vec<f32> = (0..tokens * rows).map(|i| (i % 3) as f32 - 1.0).collect();
     let mut opt_a = AdamW::new(rank * cols, AdamWConfig { lr: 1e-2, ..cfg() })?;
     let mut opt_b = AdamW::new(rows * rank, AdamWConfig { lr: 1e-2, ..cfg() })?;
@@ -116,7 +144,10 @@ fn deterministic_with_round_seed() {
     let one = tiny_run(&[3u8; 32], &far).expect("run");
     let two = tiny_run(&[3u8; 32], &far).expect("run");
     assert_eq!(one, two, "the same round trains to the same bits");
-    assert!(one.1.iter().any(|b| *b != 0), "B moved off zero: the run trained");
+    assert!(
+        one.1.iter().any(|b| *b != 0),
+        "B moved off zero: the run trained"
+    );
     let other = tiny_run(&[4u8; 32], &far).expect("run");
     assert_ne!(one, other, "another round starts from another A");
 }
@@ -124,6 +155,9 @@ fn deterministic_with_round_seed() {
 #[test]
 fn respects_timeout() {
     let gone = Deadline::after(Duration::ZERO);
-    assert!(matches!(tiny_run(&[3u8; 32], &gone), Err(EngineError::Timeout)));
+    assert!(matches!(
+        tiny_run(&[3u8; 32], &gone),
+        Err(EngineError::Timeout)
+    ));
     assert!(Deadline::after(Duration::from_secs(60)).check().is_ok());
 }
