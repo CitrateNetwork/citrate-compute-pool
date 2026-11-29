@@ -324,7 +324,7 @@ fn adapter_file_layout_drives_the_layer() {
     let (a, b) = (ad.values[0].clone(), ad.values[1].clone());
     let l = LoraLinear::new(&w, a, b, rank, 4.0).expect("layer");
     // A rows [1,2,3] and [10,20,30]: A x = [6, 60]. B rows [1,2] and [0,100]. s = 4 / 2.
-    // y = 2 * [6 + 120, 6000]. Reading A transposed gives A x = [24, 75]; B transposed, y0 = 12.
+    // y = 2 * [6 + 120, 6000]. Reading A transposed gives A x = [24, 42]; B transposed, y0 = 12.
     assert_eq!(
         l.forward(&[1.0, 1.0, 1.0], 1).expect("forward"),
         vec![252.0, 12000.0]
