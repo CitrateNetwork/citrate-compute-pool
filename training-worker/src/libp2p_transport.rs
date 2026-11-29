@@ -281,6 +281,10 @@ enum SwarmCmd {
     Broadcast(Vec<u8>),
     Dial(Multiaddr),
     ListenAddr(oneshot::Sender<Vec<Multiaddr>>),
+    /// Tests: how many peers this node knows are subscribed to its topic (the peers a
+    /// flood-publish reaches).
+    #[cfg(test)]
+    TopicPeers(oneshot::Sender<usize>),
 }
 
 /// Per-peer recv queue state. Shared between the swarm task
@@ -497,6 +501,16 @@ impl LibP2pTransport {
                                 let addrs: Vec<Multiaddr> = swarm.listeners().cloned().collect();
                                 let _ = tx.send(addrs);
                             }
+                            #[cfg(test)]
+                            SwarmCmd::TopicPeers(tx) => {
+                                let n = swarm
+                                    .behaviour()
+                                    .gossipsub
+                                    .all_peers()
+                                    .filter(|(_, topics)| topics.contains(&&own_topic_hash))
+                                    .count();
+                                let _ = tx.send(n);
+                            }
                         }
                     }
                     event = swarm.select_next_some() => {
@@ -593,6 +607,16 @@ impl LibP2pTransport {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(SwarmCmd::ListenAddr(tx))
+            .map_err(|_| LibP2pTransportError::Closed)?;
+        rx.await.map_err(|_| LibP2pTransportError::Closed)
+    }
+
+    /// Tests: the number of peers this node knows are subscribed to its topic.
+    #[cfg(test)]
+    async fn topic_peers(&self) -> Result<usize, LibP2pTransportError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SwarmCmd::TopicPeers(tx))
             .map_err(|_| LibP2pTransportError::Closed)?;
         rx.await.map_err(|_| LibP2pTransportError::Closed)
     }
@@ -962,12 +986,24 @@ mod tests {
         }
     }
 
-    /// Drain the gossipsub mesh-formation delay. Gossipsub needs a
-    /// heartbeat cycle (config'd to 200ms) after connection before
-    /// messages fan out reliably. 1s covers the connection +
-    /// identify + subscribe + heartbeat sequence with margin.
-    async fn settle_mesh() {
-        tokio::time::sleep(Duration::from_millis(1_200)).await;
+    /// Wait until `publisher` knows `n` peers subscribed to its topic: the peers its
+    /// (flood) publish reaches. A publish before that is refused (InsufficientPeers) or
+    /// skips the peer whose subscription has not arrived, and the message is lost. The
+    /// fixed 1.2 s sleep this replaces was usually enough; with libp2p 0.57 on a loaded
+    /// host it was not once in 5 full runs (three_peers_broadcast_delivers_to_others).
+    async fn wait_topic_peers(publisher: &LibP2pTransport, n: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = publisher.topic_peers().await.expect("topic peers query");
+            if got >= n {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "only {got} of {n} topic peers after 20 s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
@@ -1017,7 +1053,7 @@ mod tests {
         c.register(addr_b).await;
         c.register(addr_c).await;
 
-        settle_mesh().await;
+        wait_topic_peers(&a, 2).await;
 
         // A broadcasts.
         let msg = WorkerMessage::StepCommitted(step_commit_for(0, 0, addr_a));
@@ -1065,7 +1101,7 @@ mod tests {
             t.register(addr_a).await;
             t.register(addr_b).await;
         }
-        settle_mesh().await;
+        wait_topic_peers(&a, 1).await;
 
         // Signed by A, but claims to be someone else's step commit.
         a.broadcast(WorkerMessage::StepCommitted(step_commit_for(
@@ -1127,7 +1163,7 @@ mod tests {
         b.register(addr_a).await;
         b.register(addr_b).await;
 
-        settle_mesh().await;
+        wait_topic_peers(&a, 1).await;
 
         a.broadcast(WorkerMessage::EpochClose { epoch: 7 })
             .await

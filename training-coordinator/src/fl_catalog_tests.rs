@@ -201,8 +201,68 @@ fn cold_app(name: &str) -> (Shared, B32, RoundCatalogEntry, PathBuf) {
     let key = cfg.round_id(7);
     std::fs::create_dir_all(round_dir(&rounds, &key)).expect("round dir");
     let entry = catalog.get(&key).expect("entry").clone();
-    let app = new_app(coord, catalog, signer, Some(rounds.clone()), 40204);
+    // Grace 0: these tests count cache hits on files written a moment ago. The racy-stamp rule
+    // (a file changed within the grace is not cached) has its own tests below.
+    let app = new_app_with_grace(
+        coord,
+        catalog,
+        signer,
+        Some(rounds.clone()),
+        40204,
+        std::time::Duration::ZERO,
+    );
     (app, key, entry, round_dir(&rounds, &key).join("bundle.json"))
+}
+
+fn grace_app(name: &str, grace: std::time::Duration) -> (Shared, B32, RoundCatalogEntry, PathBuf) {
+    let (app, key, entry, bundle) = cold_app(name);
+    let app = new_app_with_grace(
+        app.coord.clone(),
+        app.catalog.clone(),
+        app.signer.clone(),
+        app.rounds.clone(),
+        app.chain_id,
+        grace,
+    );
+    (app, key, entry, bundle)
+}
+
+/// The racy-stamp rule: file times come from a coarse clock (one kernel tick on Linux), so two
+/// same-size in-place writes inside one tick leave the same stamp. A bundle changed within the
+/// grace of the moment it was stamped is therefore judged again on every request, never cached.
+#[tokio::test]
+async fn a_bundle_changed_within_the_grace_is_not_cached() {
+    let (app, key, entry, bundle) = grace_app("racy", DEFAULT_RACY_GRACE);
+    std::fs::write(&bundle, b"{\"a\": 1}").expect("write");
+    assert!(published_off_runtime(&app, key, &entry).await.is_err());
+    assert!(published_off_runtime(&app, key, &entry).await.is_err());
+    assert_eq!(verifications(&app), 2, "a racy stamp is never a cache hit");
+}
+
+#[test]
+fn a_stamp_is_settled_only_past_the_grace() {
+    let dir = std::env::temp_dir().join(format!("citrate-cat-settled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let f = dir.join("f");
+    std::fs::write(&f, b"x").expect("write");
+    let s = stamp_of(&f).expect("stat").expect("exists");
+    let now = std::time::SystemTime::now();
+    let g = DEFAULT_RACY_GRACE;
+    assert!(!s.settled(now, g), "just written");
+    assert!(s.settled(now + g + std::time::Duration::from_secs(1), g));
+    assert!(s.settled(now, std::time::Duration::ZERO), "grace 0 keeps the old behaviour");
+    // A clock behind the file (set back, or skewed) is never settled.
+    assert!(!s.settled(now - std::time::Duration::from_secs(3600), g));
+    // An mtime set into the past does not make a fresh file settled: the change time moved.
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .and_then(|h| h.set_modified(now - std::time::Duration::from_secs(3600)))
+        .expect("set mtime");
+    let s = stamp_of(&f).expect("stat").expect("exists");
+    #[cfg(unix)]
+    assert!(!s.settled(std::time::SystemTime::now(), g));
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 fn verifications(app: &Shared) -> u64 {
