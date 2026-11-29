@@ -119,7 +119,10 @@ fn unknown_type_refused() {
 
 #[test]
 fn row_bytes_overflow_refused() {
-    assert_eq!(row_bytes(GGML_TYPE_F32, usize::MAX), Err(QuantError::Overflow));
+    assert_eq!(
+        row_bytes(GGML_TYPE_F32, usize::MAX),
+        Err(QuantError::Overflow)
+    );
     assert_eq!(
         row_bytes(GGML_TYPE_Q8_0, usize::MAX / 32 * 32),
         Err(QuantError::Overflow)

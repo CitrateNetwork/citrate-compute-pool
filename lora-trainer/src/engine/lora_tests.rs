@@ -39,7 +39,8 @@ fn base(ty: u32, rng: &mut Rng) -> FrozenWeight {
 fn dense(w: &FrozenWeight) -> Vec<f32> {
     let mut out = vec![0f32; w.rows() * w.cols()];
     for o in 0..w.rows() {
-        w.row(o, &mut out[o * w.cols()..(o + 1) * w.cols()]).expect("row");
+        w.row(o, &mut out[o * w.cols()..(o + 1) * w.cols()])
+            .expect("row");
     }
     out
 }
@@ -81,7 +82,10 @@ fn forward_matches_dense_reference_q4_0_and_q8_0() {
         let y = l.forward(&x, TOKENS).expect("forward");
         let r = reference_forward(&w, &a, &b, &x, 2.0);
         for (got, want) in y.iter().zip(&r) {
-            assert!((f64::from(*got) - want).abs() < 1e-3 * (1.0 + want.abs()), "{got} vs {want}");
+            assert!(
+                (f64::from(*got) - want).abs() < 1e-3 * (1.0 + want.abs()),
+                "{got} vs {want}"
+            );
         }
     }
 }
@@ -107,7 +111,10 @@ fn lora_b_zero_is_base_only() {
 /// rounding error seen; a gradient off by 1% fails it.
 fn loss(l: &LoraLinear<'_>, x: &[f32], c: &[f32]) -> f64 {
     let y = l.forward(x, TOKENS).expect("forward");
-    y.iter().zip(c).map(|(y, c)| f64::from(*y) * f64::from(*c)).sum()
+    y.iter()
+        .zip(c)
+        .map(|(y, c)| f64::from(*y) * f64::from(*c))
+        .sum()
 }
 
 fn check_close(analytic: f32, numeric: f64, what: &str) {
@@ -125,7 +132,12 @@ fn finite_difference_checks_dx_da_db() {
             let wf = rng.vec(ROWS * COLS);
             let bytes = wf.iter().flat_map(|v| v.to_le_bytes()).collect();
             let w = FrozenWeight::new(GGML_TYPE_F32, COLS, ROWS, bytes).expect("f32 base");
-            (w, rng.vec(RANK * COLS), rng.vec(ROWS * RANK), rng.vec(TOKENS * COLS))
+            (
+                w,
+                rng.vec(RANK * COLS),
+                rng.vec(ROWS * RANK),
+                rng.vec(TOKENS * COLS),
+            )
         } else {
             layer(ty, 0xfeed_beef)
         };
@@ -173,7 +185,12 @@ fn backward_accumulates_into_the_grads() {
     let mut twice = l.zero_grads();
     l.backward(&x, &c, TOKENS, &mut twice).expect("backward");
     l.backward(&x, &c, TOKENS, &mut twice).expect("backward");
-    for (o, t) in once.a.iter().chain(&once.b).zip(twice.a.iter().chain(&twice.b)) {
+    for (o, t) in once
+        .a
+        .iter()
+        .chain(&once.b)
+        .zip(twice.a.iter().chain(&twice.b))
+    {
         assert_eq!(*t, 2.0 * o);
     }
 }
@@ -195,15 +212,30 @@ fn forward_and_backward_are_bit_identical_run_to_run() {
 #[test]
 fn shapes_are_checked() {
     let (w, a, b, x) = layer(GGML_TYPE_Q8_0, 1);
-    assert!(LoraLinear::new(&w, a[1..].to_vec(), b.clone(), RANK, 1.0).is_err(), "short A");
-    assert!(LoraLinear::new(&w, a.clone(), b[1..].to_vec(), RANK, 1.0).is_err(), "short B");
-    assert!(LoraLinear::new(&w, a.clone(), b.clone(), 0, 1.0).is_err(), "rank 0");
-    assert!(LoraLinear::new(&w, a.clone(), b.clone(), RANK, f32::NAN).is_err(), "NaN alpha");
+    assert!(
+        LoraLinear::new(&w, a[1..].to_vec(), b.clone(), RANK, 1.0).is_err(),
+        "short A"
+    );
+    assert!(
+        LoraLinear::new(&w, a.clone(), b[1..].to_vec(), RANK, 1.0).is_err(),
+        "short B"
+    );
+    assert!(
+        LoraLinear::new(&w, a.clone(), b.clone(), 0, 1.0).is_err(),
+        "rank 0"
+    );
+    assert!(
+        LoraLinear::new(&w, a.clone(), b.clone(), RANK, f32::NAN).is_err(),
+        "NaN alpha"
+    );
     let l = LoraLinear::new(&w, a, b, RANK, 1.0).expect("layer");
     assert!(l.forward(&x[1..], TOKENS).is_err(), "short x");
     assert!(l.forward(&x, 0).is_err(), "no tokens");
     let mut g = l.zero_grads();
-    assert!(l.backward(&x, &[0.0; 3], TOKENS, &mut g).is_err(), "short dy");
+    assert!(
+        l.backward(&x, &[0.0; 3], TOKENS, &mut g).is_err(),
+        "short dy"
+    );
 }
 
 #[test]
@@ -213,8 +245,14 @@ fn frozen_weight_byte_length_must_match() {
     assert!(FrozenWeight::new(GGML_TYPE_Q4_0, 64, 2, vec![0; 2 * row - 1]).is_err());
     assert!(FrozenWeight::new(GGML_TYPE_Q4_0, 64, 2, vec![0; 2 * row + 1]).is_err());
     assert!(FrozenWeight::new(GGML_TYPE_Q4_0, 63, 2, vec![0; 2 * row]).is_err());
-    assert!(FrozenWeight::new(GGML_TYPE_Q4_0, 64, 0, vec![]).is_err(), "no rows");
-    assert!(FrozenWeight::new(GGML_TYPE_Q4_0, 64, usize::MAX, vec![]).is_err(), "overflow");
+    assert!(
+        FrozenWeight::new(GGML_TYPE_Q4_0, 64, 0, vec![]).is_err(),
+        "no rows"
+    );
+    assert!(
+        FrozenWeight::new(GGML_TYPE_Q4_0, 64, usize::MAX, vec![]).is_err(),
+        "overflow"
+    );
     let w = FrozenWeight::new(GGML_TYPE_Q4_0, 64, 2, vec![0; 2 * row]).expect("weight");
     let mut out = [0f32; 64];
     assert!(w.row(2, &mut out).is_err(), "row past the end");
@@ -226,27 +264,42 @@ fn alpha_zero_scales_by_one_as_llama_cpp() {
     let (w, a, b, x) = layer(GGML_TYPE_Q8_0, 21);
     let zero = LoraLinear::new(&w, a.clone(), b.clone(), RANK, 0.0).expect("alpha 0");
     let rank = LoraLinear::new(&w, a, b, RANK, RANK as f32).expect("alpha = rank");
-    assert_eq!(zero.forward(&x, TOKENS).expect("forward"), rank.forward(&x, TOKENS).expect("forward"));
+    assert_eq!(
+        zero.forward(&x, TOKENS).expect("forward"),
+        rank.forward(&x, TOKENS).expect("forward")
+    );
 }
 
 /// The layout comes from the adapter file, not from this module's own indexing: an adapter
 /// written with llama.cpp's shapes (`lora_a` ne [cols, rank], `lora_b` ne [rank, rows]) and read
-/// back through the shared GGUF reader gives `y = s B (A x)` worked by hand.
+/// back through the shared GGUF reader gives `y = s B (A x)` worked by hand. Rank 2 with no
+/// symmetric values, so reading either matrix transposed gives a different `y`.
 #[test]
 fn adapter_file_layout_drives_the_layer() {
     use crate::gguf::{encode_f32, Adapter, OutTensor, Value};
-    let (cols, rows) = (2usize, 3usize);
+    let (cols, rows) = (3usize, 2usize);
     let kv = vec![
-        ("general.architecture".to_string(), Value::Str("gemma4".into())),
+        (
+            "general.architecture".to_string(),
+            Value::Str("gemma4".into()),
+        ),
         ("general.type".to_string(), Value::Str("adapter".into())),
         ("adapter.type".to_string(), Value::Str("lora".into())),
-        ("adapter.lora.alpha".to_string(), Value::F32(2.0)),
+        ("adapter.lora.alpha".to_string(), Value::F32(4.0)),
     ];
     let bytes = encode_f32(
         &kv,
         &[
-            OutTensor { name: "blk.0.attn_q.weight.lora_a", dims: &[2, 1], values: &[1.0, 2.0] },
-            OutTensor { name: "blk.0.attn_q.weight.lora_b", dims: &[1, 3], values: &[1.0, 10.0, 100.0] },
+            OutTensor {
+                name: "blk.0.attn_q.weight.lora_a",
+                dims: &[3, 2],
+                values: &[1.0, 2.0, 3.0, 10.0, 20.0, 30.0],
+            },
+            OutTensor {
+                name: "blk.0.attn_q.weight.lora_b",
+                dims: &[2, 2],
+                values: &[1.0, 2.0, 0.0, 100.0],
+            },
         ],
     )
     .expect("encode");
@@ -256,14 +309,26 @@ fn adapter_file_layout_drives_the_layer() {
     std::fs::write(&p, bytes).expect("write");
     let ad = Adapter::load(&p).expect("load");
     std::fs::remove_dir_all(&dir).expect("cleanup");
-    let ta = &ad.header.tensors[0];
-    let tb = &ad.header.tensors[1];
+    let (ta, tb) = (&ad.header.tensors[0], &ad.header.tensors[1]);
     let rank = ta.dims[1] as usize;
-    assert_eq!((ta.dims[0] as usize, tb.dims[0] as usize, tb.dims[1] as usize), (cols, rank, rows));
-    let w = FrozenWeight::new(GGML_TYPE_F32, cols, rows, vec![0; cols * rows * 4]).expect("zero base");
-    let l = LoraLinear::new(&w, ad.values[0].clone(), ad.values[1].clone(), rank, 2.0).expect("layer");
-    // A x = 1*3 + 2*5 = 13; s = alpha / rank = 2; y = 2 * 13 * [1, 10, 100].
-    assert_eq!(l.forward(&[3.0, 5.0], 1).expect("forward"), vec![26.0, 260.0, 2600.0]);
+    assert_eq!(
+        (
+            ta.dims[0] as usize,
+            tb.dims[0] as usize,
+            tb.dims[1] as usize
+        ),
+        (cols, rank, rows)
+    );
+    let zero = vec![0; cols * rows * 4];
+    let w = FrozenWeight::new(GGML_TYPE_F32, cols, rows, zero).expect("zero base");
+    let (a, b) = (ad.values[0].clone(), ad.values[1].clone());
+    let l = LoraLinear::new(&w, a, b, rank, 4.0).expect("layer");
+    // A rows [1,2,3] and [10,20,30]: A x = [6, 60]. B rows [1,2] and [0,100]. s = 4 / 2.
+    // y = 2 * [6 + 120, 6000]. Reading A transposed gives A x = [24, 75]; B transposed, y0 = 12.
+    assert_eq!(
+        l.forward(&[1.0, 1.0, 1.0], 1).expect("forward"),
+        vec![252.0, 12000.0]
+    );
 }
 
 /// A pinned result: a change to the reduction order or the accumulator type changes these bits,
@@ -276,8 +341,17 @@ fn forward_and_backward_golden_bits() {
     let y = l.forward(&x, TOKENS).expect("forward");
     let mut g = l.zero_grads();
     let dx = l.backward(&x, &y, TOKENS, &mut g).expect("backward");
-    let fold = |v: &[f32]| v.iter().fold(0u64, |h, f| h.rotate_left(5) ^ u64::from(f.to_bits()));
-    assert_eq!((fold(&y), fold(&dx), fold(&g.a), fold(&g.b)),
-        (12989495183612128359, 7249532809469224081, 7113741892448475380, 16410256231492221062)
+    let fold = |v: &[f32]| {
+        v.iter()
+            .fold(0u64, |h, f| h.rotate_left(5) ^ u64::from(f.to_bits()))
+    };
+    assert_eq!(
+        (fold(&y), fold(&dx), fold(&g.a), fold(&g.b)),
+        (
+            12989495183612128359,
+            7249532809469224081,
+            7113741892448475380,
+            16410256231492221062
+        )
     );
 }
