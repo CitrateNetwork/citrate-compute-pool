@@ -150,6 +150,9 @@ ProtectControlGroups=true
 RestrictNamespaces=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
@@ -163,7 +166,12 @@ WantedBy=multi-user.target
   block. Root and the `citrate-fl` user can still read them through `/proc/<pid>/environ`.
 - That is why the host runs nothing else, and why `citrate-fl` is a dedicated user with no shell
   and no other process.
-- `ProtectProc=invisible` hides the processes from other users.
+- `ProtectProc=invisible` hides the processes from other users, not from the same user. `op run`
+  stays alive as the coordinator's parent, as `citrate-fl`, with the token in its environment.
+  A compromised coordinator could therefore read the token from `/proc/<ppid>/environ`. The token
+  can read only this one item, which the coordinator already holds, but it outlives a key
+  rotation. So after any suspected compromise, revoke the token together with the key (see
+  Rollback).
 - The coordinator logs the operator address at start, never the key.
 
 The binary refuses to boot when:
@@ -184,7 +192,8 @@ curl -fsS https://fl.citrate.ai/v1/rounds -o /tmp/rounds.json
 jq -e '.v == 1 and .chainId == 40204' /tmp/rounds.json
 jq -e '[.rounds[] | select(.kind == "open")] | length >= 1' /tmp/rounds.json   # the public round
 jq -e '[.rounds[] | .terms] | all(. == null)' /tmp/rounds.json                 # stage 1: no terms
-journalctl -u citrate-fl-coordinator -n 50 | grep -v -i 'op://'     # no secret is logged
+# No secret in the logs: this fails if a reference, a 64-hex key or the token name appears.
+! journalctl -u citrate-fl-coordinator -n 500 | grep -Eiq 'op://|0x[0-9a-f]{64}|OP_SERVICE_ACCOUNT_TOKEN'
 ```
 
 **Signature check:** run the shared golden-vector verifier the same way core does, against the
@@ -199,7 +208,7 @@ L8-WP25's named test) is a follow-up PR. It will run this list plus the signatur
 |---|---|
 | `systemctl stop citrate-fl-coordinator` | the routes go away; core shows the coordinator as unreachable |
 | Remove the Cloudflare record | `fl.citrate.ai` stops resolving |
-| Revoke the `sa-fl-coordinator` token in 1Password | the key cannot be read at the next start, even with the host intact |
+| Revoke the `sa-fl-coordinator` token in 1Password | the key cannot be read at the next start, even with the host intact. **Always do this together with any key rotation after a suspected compromise**, then mint a new token straight into `op.env`. |
 | Set the profile's `flCoordinator` to `null` (L0 release) | every member is back to "coordinator not published for this network yet" |
 | Destroy the droplet | nothing of the key is on its disk; the token file goes with it |
 
