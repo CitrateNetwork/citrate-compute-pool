@@ -14,8 +14,8 @@
 //! instead of writing a poisoned adapter.
 //!
 //! **The start.** A round's start adapter carries the values every member trains from. The one
-//! case that cannot train is a `lora_a` of all zeros (with `lora_b` zero too, as a fresh adapter
-//! is, no gradient reaches either). Such an `A` is filled from the round id, Kaiming-uniform with
+//! case that cannot train is a fresh adapter: `lora_a` and `lora_b` both all zeros, so no
+//! gradient reaches either. Only then is `A` filled from the round id, Kaiming-uniform with
 //! bound `1 / sqrt(cols)` as LoRA's reference implementation starts it, per layer; `B` is never
 //! touched, so the adapted layer still starts equal to the base. Every member of a round fills
 //! the same values, and a run is bit-identical on one machine (`deterministic_with_round_seed`).
@@ -130,17 +130,23 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// When every value of `a` (`rank x cols`) is zero, fill it from `round_id` and `layer`,
-/// uniform in `(-1/sqrt(cols), 1/sqrt(cols))`, and return true. Otherwise leave it exactly as
-/// it is and return false.
+/// When the adapter is fresh (every value of `a`, `rank x cols`, and of `b` is zero), fill `a`
+/// from `round_id` and `layer`, uniform in `(-1/sqrt(cols), 1/sqrt(cols))`, and return true.
+/// Otherwise (a trained `a`, or a zero `a` beside a trained `b`, which is the start adapter's own
+/// state) leave it exactly as it is and return false. `b` is only read.
 pub fn seed_lora_a_if_zero(
     a: &mut [f32],
+    b: &[f32],
     round_id: &[u8; 32],
     layer: u32,
     rank: usize,
     cols: usize,
 ) -> bool {
-    if cols == 0 || a.len() != rank.saturating_mul(cols) || a.iter().any(|v| *v != 0.0) {
+    if cols == 0
+        || a.len() != rank.saturating_mul(cols)
+        || a.iter().any(|v| *v != 0.0)
+        || b.iter().any(|v| *v != 0.0)
+    {
         return false;
     }
     let mut state = u64::from(layer).wrapping_mul(0xd1b5_4a32_d192_ed03);

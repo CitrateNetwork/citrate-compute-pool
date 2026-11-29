@@ -104,7 +104,14 @@ fn a_zero_lora_a_is_seeded_from_the_round_and_b_is_left_alone() {
     assert_ne!(a, other_round);
     // A start adapter that already has values keeps them exactly.
     let mut trained = vec![0.25f32; 24];
-    assert!(!seed_lora_a_if_zero(&mut trained, &[0.0; 6], &round, 0, 3, 8));
+    assert!(!seed_lora_a_if_zero(
+        &mut trained,
+        &[0.0; 6],
+        &round,
+        0,
+        3,
+        8
+    ));
     assert!(trained.iter().all(|v| *v == 0.25));
 }
 
