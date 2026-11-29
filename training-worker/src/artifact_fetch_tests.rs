@@ -8,10 +8,24 @@
 use super::*;
 
 fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("citrate-fetch-test-{name}"));
+    // One folder per process and per call: the temp dir is shared by every process on the host.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("citrate-fetch-test-{name}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// Two test processes (two checkouts on one build host, or two `cargo test` runs) share the
+/// system temp folder, so a fixed name lets one process delete or overwrite the other's files.
+#[test]
+fn tmpdir_names_never_collide_across_processes_or_calls() {
+    let (a, b) = (tmpdir("collide"), tmpdir("collide"));
+    assert_ne!(a, b, "two calls get two folders");
+    let pid = std::process::id().to_string();
+    assert!(a.to_string_lossy().contains(&pid), "the folder names this process: {}", a.display());
+    let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
 }
 
 /// A mirror that serves exactly what it is told to, including lies.

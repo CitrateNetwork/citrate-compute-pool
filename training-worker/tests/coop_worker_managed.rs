@@ -8,7 +8,6 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -171,11 +170,21 @@ fn vector_file(name: &str) -> Vec<u8> {
     .expect("vector")
 }
 
+/// Written by a `/bin/sh` child that exits before the script runs, so no write descriptor for
+/// it is ever open in this process for another test thread's fork to inherit (ETXTBSY, as core
+/// #1086 fixed).
 fn script(path: &Path, body: &str) {
-    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("script");
-    let mut perm = std::fs::metadata(path).expect("meta").permissions();
-    perm.set_mode(0o755);
-    std::fs::set_permissions(path, perm).expect("chmod");
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+        ])
+        .arg(format!("#!/bin/sh\n{body}\n"))
+        .arg(path)
+        .status()
+        .expect("sh");
+    assert!(status.success(), "writing {} failed", path.display());
 }
 
 /// Stage everything core would: the store, the exported dataset version, consent for the
