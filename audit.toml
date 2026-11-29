@@ -11,43 +11,8 @@
 # time by the audit reviewer; they MUST match an open REM with explicit
 # scope.
 ignore = [
-    # ─────────────────────────────────────────────────────────────────
-    # REM-15a (open — upstream-blocked)
-    # ─────────────────────────────────────────────────────────────────
-    # RUSTSEC-2026-0119 — hickory-proto O(n²) name compression DoS.
-    # Fixed in hickory-proto >=0.26.1. libp2p-mdns ^0.48.0 (which the
-    # libp2p umbrella 0.56 pulls transitively) pins hickory ^0.25, so
-    # cargo's resolver cannot move us to 0.26.1 until libp2p-mdns
-    # upstream bumps. compute-pool does not actually use mdns (the
-    # libp2p feature list excludes it: see training-worker/Cargo.toml
-    # libp2p features [tokio, tcp, noise, yamux, gossipsub, identify,
-    # ping, macros, ed25519, secp256k1]). The hickory-proto path is
-    # therefore present-in-lockfile but not present-in-binary.
-    # Watch: https://github.com/libp2p/rust-libp2p/issues
-    # Verdict per fp-check F-07: TRUE POSITIVE for the libp2p mesh
-    # reachability *if* mdns were enabled; ignorable today because
-    # mdns is off.
-    "RUSTSEC-2026-0119",
-
-    # RUSTSEC-2026-0118 — hickory-proto NSEC3 unbounded loop.
-    # "No fixed upgrade is available" per the advisory itself. Same
-    # path as 0119 (libp2p-mdns transitive). Re-evaluate when
-    # hickory-proto ships a fix; remove this ignore entry then.
-    "RUSTSEC-2026-0118",
-
-    # ─────────────────────────────────────────────────────────────────
-    # CCP-06 (federation graded audit 2026-09-02) — lockfile-only,
-    # not-in-binary. Documented here (mirroring the hickory rationale)
-    # so the tripwire is GREEN rather than RED on an un-triaged advisory.
-    # ─────────────────────────────────────────────────────────────────
-    # RUSTSEC-2026-0185 — quinn-proto remote memory exhaustion (HIGH).
-    # quinn is pulled ONLY by libp2p-quic, and the compute-pool libp2p
-    # feature list excludes `quic` (see training-worker/Cargo.toml:
-    # [tokio, tcp, noise, yamux, gossipsub, identify, ping, macros,
-    # ed25519, secp256k1]). `cargo tree -i quinn-proto -e normal` prints
-    # nothing — present-in-lockfile, NOT present-in-binary. Re-evaluate
-    # (and prefer a bump) the moment a `quic` transport is enabled.
-    "RUSTSEC-2026-0185",
+    # REM-15a (hickory-proto 0118/0119) and CCP-06 (quinn-proto 0185) closed by the
+    # libp2p 0.56 -> 0.57 bump on 2026-11-29 (hickory 0.26.4, quinn-proto 0.11.19).
 
     # ─────────────────────────────────────────────────────────────────
     # Dated acceptances (2026-11-28). EXPIRES 2027-01-31: the audit
@@ -59,30 +24,9 @@ ignore = [
     # ─────────────────────────────────────────────────────────────────
     "RUSTSEC-2026-0387", # crypto-bigint 0.5.5 via k256 0.13: accepted until 2027-01-31, tracked in CitrateNetwork/citrate-security#204
 
-    # libp2p-gossipsub 0.49.5. Fixed in 0.50.1, which needs the libp2p 0.57
-    # umbrella bump (its own WP). In-binary in the worker mesh; a memory
-    # growth DoS, no key or secret on the path.
-    "RUSTSEC-2026-0534", # unbounded backoff state from PRUNE for unknown topics
-
-    # hickory-proto / hickory-resolver 0.25.2. Same path and rationale as
-    # REM-15a above: pulled by libp2p-mdns, which is not enabled, so
-    # `cargo tree -i hickory-proto --all-features -e normal` prints nothing
-    # (lockfile only, not in any binary). Clears with the libp2p 0.57 bump.
-    "RUSTSEC-2026-0487", # panic on malformed alpn in SVCB/HTTPS
-    "RUSTSEC-2026-0489", # panic on single-quote SVCB param
-    "RUSTSEC-2026-0490", # zone lexer panic on long token
-    "RUSTSEC-2026-0491", # memory amplification from header record counts
-    "RUSTSEC-2026-0504", # inverted NSEC3 comparison
-    "RUSTSEC-2026-0505", # NSEC3 owner not checked against zone
-    "RUSTSEC-2026-0511", # NXDOMAIN for empty non-terminal
-    "RUSTSEC-2026-0512", # unrelated signed RRset accepted
-    "RUSTSEC-2026-0514", # resolver returned records failing DNSSEC
-    "RUSTSEC-2026-0530", # parent-side NSEC at zone cut
-    "RUSTSEC-2026-0531", # child-side NSEC/NSEC3 for delegation
-    "RUSTSEC-2026-0532", # parent-side NSEC3 at zone cut
-    "RUSTSEC-2026-0549", # NSEC3 NODATA at apex
-    "RUSTSEC-2026-0550", # unsigned NSEC/NSEC3 in proof
-    "RUSTSEC-2026-0551", # other-class records marked secure
+    # libp2p-gossipsub 0534 and the fifteen hickory-proto / hickory-resolver 2026-05xx
+    # advisories closed by the libp2p 0.57 bump on 2026-11-29 (gossipsub 0.50.1,
+    # hickory 0.26.4).
 
     # zip 1.1.4. Pulled only by candle-core 0.8, which is behind the optional
     # `candle-gpu` feature (off by default; not in the default build of any
@@ -95,16 +39,16 @@ ignore = [
     "RUSTSEC-2026-0545", # AES entries without MAC check
     "RUSTSEC-2026-0548", # stream reader local-header names
 
-    # curve25519-dalek 4.1.3 (ed25519-dalek 2.2.0 via libp2p-identity; x25519-dalek 2.0.1 and
-    # snow 0.9.6 via libp2p-noise). EXPIRES 2027-02-28 (added 2026-11-29). The advisory is a
-    # scalar multiplication bug in the AVX-512 IFMA backend, fixed in 5.1.0. In 4.x that backend
-    # compiles only under the crate's nightly cfg; rust-toolchain.toml pins stable 1.96.0, and
-    # scripts/ci/check-dalek-avx512.py (run before cargo audit) fails CI on a 5.0.x row, a
-    # toolchain other than the pinned one, a nightly/beta toolchain, or a build setting that
-    # compiles that backend; its docstring has the source and build evidence. Even the newest
-    # libp2p-noise (0.47.0) depends on snow 0.10, which requires curve25519-dalek ^4.1.3, so no
-    # bump clears it today. Tracked in CitrateNetwork/citrate-compute-pool#43.
-    "RUSTSEC-2026-0620", # AVX-512 backend scalar multiplication (backend not compiled here)
+    # curve25519-dalek 4.1.3. EXPIRES 2027-02-28 (added 2026-11-29). The advisory is a scalar
+    # multiplication bug in the AVX-512 IFMA backend, fixed in 5.1.0. After the libp2p 0.57
+    # bump, native builds compile 5.1.0 (ed25519-dalek 3, x25519-dalek 3); 4.1.3 stays in the
+    # lockfile only through snow 0.10's default resolver, which libp2p-noise 0.47 enables only
+    # for wasm32 (`cargo tree -i curve25519-dalek@4.1.3 --target x86_64-unknown-linux-gnu`
+    # prints nothing). Lockfile only, so cargo audit still reports it. Guards:
+    # scripts/ci/check-dalek-avx512.py (build files) and scripts/ci/probe-dalek-backend.py (the
+    # dalek-0620 job in ci.yml: fails if a native build ever compiles 4.1.3 with that backend).
+    # Clears when snow's default resolver moves to curve25519-dalek 5. Tracked in #43.
+    "RUSTSEC-2026-0620", # AVX-512 backend scalar multiplication (4.1.3 lockfile only)
 ]
 
 # NOTE (CCP-06): the two OTHER advisories the 2026-09-02 audit flagged

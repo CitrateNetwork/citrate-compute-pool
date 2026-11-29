@@ -61,7 +61,12 @@ rand = "0.8"
 # fp-checked at per-repo/citrate-compute-pool/F-07_FP_CHECK.md = REM-15a).
 # 0.54 → 0.56 is a two-minor bump; libp2p public API for tcp+noise+yamux+
 # gossipsub+identify+ping has been stable across these minors.
-libp2p = "0.56"
+# 2026-11-29: 0.56 -> 0.57 (RUSTSEC-2026-0620 upgrade-first): native builds move to
+# curve25519-dalek 5.1.0 (libp2p-identity 0.3 / ed25519-dalek 3, libp2p-noise 0.47 /
+# x25519-dalek 3), and gossipsub 0.50.1, hickory 0.26.4 and quinn-proto 0.11.19 close
+# RUSTSEC-2026-0534, 0118/0119, the 2026-05xx hickory set and 0185. No source change
+# was needed; cargo clippy -D warnings and all 634 workspace tests pass.
+libp2p = "0.57"
 quinn = "0.11"
 
 # Storage
