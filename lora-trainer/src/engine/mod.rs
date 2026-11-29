@@ -10,4 +10,5 @@
 //! training loop lands (WP23d2).
 
 pub mod lora;
+pub mod optim;
 pub mod quant;
