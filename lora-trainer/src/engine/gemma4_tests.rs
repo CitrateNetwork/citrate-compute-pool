@@ -150,6 +150,26 @@ fn the_layout_check_passes_a_complete_model_and_names_a_missing_tensor() {
 }
 
 #[test]
+fn a_tensor_whose_dims_overflow_is_refused_not_wrapped() {
+    // Review of #55: [32, 2^40, 2^40] multiplies past u64. Unchecked, the product panics in a
+    // test build and wraps in release, and a wrapped small extent would pass the file-length check.
+    let mut g = toy(toy_kv(), toy_tensors(None));
+    g.tensors[0].dims = vec![32, 1 << 40, 1 << 40];
+    let e = check_bounds(&g).expect_err("an overflowing extent is refused");
+    assert!(e.to_string().contains("overflows"), "{e}");
+    // A row length past usize on a 32-bit target, or a row-bytes product past u64, is refused too.
+    let mut g = toy(toy_kv(), toy_tensors(None));
+    g.tensors[0].dims = vec![u64::MAX - 31, 1];
+    assert!(check_bounds(&g).is_err());
+    // The overflowing tensor is named.
+    let mut g = toy(toy_kv(), toy_tensors(None));
+    let name = g.tensors[0].name.clone();
+    g.tensors[0].dims = vec![32, u64::MAX, 2];
+    let e = check_bounds(&g).expect_err("overflow");
+    assert!(e.to_string().contains(&name), "{e}");
+}
+
+#[test]
 fn a_tensor_of_the_wrong_shape_or_type_is_named() {
     let mut t = toy_tensors(None);
     for (name, dims) in t.iter_mut() {
