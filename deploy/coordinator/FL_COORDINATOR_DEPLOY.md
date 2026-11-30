@@ -107,10 +107,34 @@ Caddy site block (`/etc/caddy/Caddyfile`):
 
 ```caddyfile
 fl.citrate.ai {
-    tls /etc/caddy/origin/fl.citrate.ai.pem /etc/caddy/origin/fl.citrate.ai.key
+    tls /etc/caddy/origin/fl.citrate.ai.pem /etc/caddy/origin/fl.citrate.ai.key {
+        protocols tls1.3
+        curves x25519mlkem768
+    }
     reverse_proxy 127.0.0.1:8088
 }
 ```
+
+**Post-quantum TLS (SEC6-05, lead decision 2026-11-30).** Two hops, both hybrid-only:
+
+1. Worker to Cloudflare's edge: the worker dials with rustls on aws-lc-rs, TLS 1.3 only, and
+   offers ONLY the hybrid group X25519MLKEM768 (`training-worker/src/tls.rs`,
+   `KxPolicy::HybridOnly`). A peer without it fails the handshake.
+2. Cloudflare's edge to the origin: the edge decrypts and re-encrypts. The origin (Caddy 2.10 or
+   later, Go's crypto/tls) is TLS 1.3 only and offers ONLY `x25519mlkem768`, so Cloudflare's
+   origin pull is hybrid or fails. Rollback, if the origin pull fails: add `x25519` back to
+   `curves` (one line), and record the classical hop as a residual with the owner.
+
+Reroll-day checks (owner list), with OpenSSL 3.5 or later, all before the first round:
+
+- From any machine: `openssl s_client -connect fl.citrate.ai:443 -tls1_3 -groups X25519MLKEM768 </dev/null`
+  completes and prints `Negotiated TLS1.3 group: X25519MLKEM768`.
+- On the droplet: `openssl s_client -connect 127.0.0.1:443 -servername fl.citrate.ai -tls1_3 -groups X25519MLKEM768 </dev/null`
+  succeeds, and the same with `-groups X25519` FAILS (the origin refuses classical).
+- `curl -fsS https://fl.citrate.ai/v1/status` succeeds (Cloudflare's origin pull negotiated the
+  hybrid group, since the origin offers nothing else).
+
+Until these pass, the edge-to-origin hop is a named residual (LOG.md, SEC6-05, owner).
 
 ## 4. The unit: `citrate-fl-coordinator.service`
 

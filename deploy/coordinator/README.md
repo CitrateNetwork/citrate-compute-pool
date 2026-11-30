@@ -263,9 +263,14 @@ rounds directory:
 citrate-fl-round aggregate --config round.json --ordinal N \
   --state /var/lib/citrate-coordinator/state.json \
   --deltas "$CITRATE_COORDINATOR_FL_DELTA_DIR" --delta-key "$CITRATE_COORDINATOR_FL_DELTA_KEY_FILE" \
-  --start start.gguf --rpc URL \
+  --start start.gguf --rpc http://127.0.0.1:8545 \
   --out "$CITRATE_COORDINATOR_FL_DELTA_DIR/rounds/<round id hex, no 0x>"
 ```
+
+`--rpc` is the coordinator's own Citrate node on this machine (loopback only). The aggregator
+sends every member's rows to that node's `0x0110` precompile, so any other URL is refused, and
+it checks first that the node is on the round's chain and has the round's ledger (SEC6-01).
+A challenge replays the same precompile, so the result is byte-identical.
 
 The adapter route answers 404 until `bundle.json` is there. It serves the
 adapter only when the bundle names this round, ordinal and config hash, its

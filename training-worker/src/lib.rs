@@ -89,6 +89,7 @@ pub mod outbound;
 pub mod pipeline;
 pub mod q16_commitment;
 pub mod quantize;
+pub mod tls;
 pub mod transport;
 pub mod types;
 pub mod wallet;
