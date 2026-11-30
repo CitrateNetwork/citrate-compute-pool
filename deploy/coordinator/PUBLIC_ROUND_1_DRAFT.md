@@ -23,14 +23,13 @@ There are two files:
 
 ## Waits on (the first start needs all three)
 
-1. **`cluster_id`**: the owner's on-chain `registerCluster` transaction (below). There is no merged
-   pin yet.
+1. **`cluster_id`**: the `registerCluster` transaction below, sent from the FRL commit key after the
+   owner's go (relayed by the lead). Not sent yet.
 2. **`roster`**: a fixed roster of real device worker keys, at least `min_participants`. There is no
    fake or placeholder roster. A real open round needs the device worker keys and join admission of
    L8-WP05 (private).
-3. **Cloudflare step 3**: Full (strict) for this host and the Origin CA certificate. The token
-   needs Zone > Config Rules: Edit and Zone > SSL and Certificates: Edit. The proxied record is in
-   place.
+3. ~~Cloudflare step 3~~: done 2026-11-30 (Full strict rule for this host, Origin CA certificate,
+   Caddy running; see `FL_COORDINATOR_DEPLOY.md` step 3).
 
 `config_hash` and `round_id` are computed by `citrate-fl-round config-hash` once `cluster_id` and
 the roster exist. They are never chosen by hand.
@@ -41,18 +40,18 @@ the roster exist. They are never chosen by hand.
 |---|---|---|---|
 | `chain_id` | `40204` | approved | network profile (r1007) |
 | `ledger` | `0x25fc02fbfad9589d0dde84f858d0962bfa0253c5` | approved | FederatedRoundLedger, core `src-tauri/addresses/40204.json` |
-| `cluster_id` | none yet | **waits on the owner** | the `registerCluster` transaction below (`clusterIdOf(coordinator, salt)`) |
+| `cluster_id` | `0x397c2359c0daeb9b337a0341b7d4c447ca657f89d5ef712692418ac36280a08f` once sent | **waits on the owner's go** | the `registerCluster` call below; `clusterIdOf(0x8783...90F6, salt)` read on r1007 2026-11-30 |
 | `base_model_sha256` | `0xa555b900214b477d8880e7832e0b8925e139b0159640036b09fe472b6f2097f2` | approved | core `src-tauri/src/model.rs` `MODEL_SHA256` (`gemma-4-E4B-it-Q4_0.gguf`); the file downloaded from `https://citrate.ai/download/model` on build host 2 hashed to this value on 2026-11-30 |
 | `start_adapter_sha256` | `0xdec10270f71ac4958409d6ad95a13a50ab10e4041e5c5e81dc6dd883023dc2d6` | approved parameters, sha recorded | `citrate-fl-round init-adapter --base gemma-4-E4B-it-Q4_0.gguf --rank 16 --alpha 16 --targets attn_q,attn_v --seed 1 --out start-r16-a16-s1.gguf`, built from compute-pool main `8d74e76b`; 132 tensors, 4,538,368 values, 18,162,464 bytes; the same sha on a second run |
 | `roster` | none yet | **waits on L8-WP05** | device worker keys, strictly ascending |
 | `min_participants` | `3` | approved (test default) | `training-coordinator/src/fl_round_tests.rs:203`; the floor is `MIN_PARTICIPANTS_FLOOR = 3` (`round.rs:20`) |
-| `chunk_dim` | `4` | approved (test default), **see note 1** | `fl_round_tests.rs:204` |
+| `chunk_dim` | `4` | **draft** until L8-WP19 measures it (lead, 2026-11-30), **see note 1** | `fl_round_tests.rs:204` |
 | `value_scale_log2` | `8` | approved (test default) | `fl_round_tests.rs:205` |
 | `threshold_pos` | `32768` | approved (test default) | `fl_round_tests.rs:206` |
 | `threshold_neg` | `-32768` | approved (test default) | `fl_round_tests.rs:207` |
 | `confidence` | `Nonzero` | approved (test default) | `fl_round_tests.rs:208`; FRL accepts only `CONFIDENCE_NONZERO` |
 | `weight` | `Uniform` | approved (test default) | `fl_round_tests.rs:209`; FRL accepts only `WEIGHT_UNIFORM` |
-| `max_values` | the test default is `65536`, **see note 2** | needs a correction | `fl_round_tests.rs:210` |
+| `max_values` | `4538368` | approved (lead, owner-delegated, 2026-11-30), **see note 2** | the start adapter's exact value count |
 
 **Note 1, `chunk_dim`.** FRL bounds `participants x chunk_dim` at `MAX_CHUNK_CELLS = 4096`
 (`FederatedRoundLedger.sol` `registerCluster` and `commitRound`). The bound trades the largest
@@ -68,7 +67,7 @@ measure in the WP19 two-machine round before any value goes live.
 **Note 2, `max_values`.** `max_values` caps one participant's delta, in values. A rank 16
 `attn_q,attn_v` adapter on E4B has 4,538,368 values, so the test default of `65536` would refuse
 every honest submission. Proposed: `4538368`, the start adapter's exact value count (the adapter
-layout is fixed by the start adapter). The lead or owner confirms this.
+layout is fixed by the start adapter). Approved 2026-11-30.
 
 ## The round file (`RoundMeta`)
 
@@ -106,29 +105,54 @@ to a host.
 - **Contract:** FederatedRoundLedger `0x25fc02fbfad9589d0dde84f858d0962bfa0253c5` on chain 40204.
 - **Function:** `registerCluster(bytes32 salt, ClusterRules rules) returns (bytes32 clusterId)`
   (`citrate-chain` `contracts/src/FederatedRoundLedger.sol:164`).
-- **Sender (role):** the round coordinator, the address that will later call `commitRound`.
-  `commitRound` refuses any other sender (`msg.sender != cl.coordinator`). In this deploy that is
-  the operator address `0xd76A68A7d491FdE6404B5F2CE596382f146b398c`, the key the coordinator holds.
-- **`salt`:** `keccak256("citrate-public-round/1")`, or any owner-chosen `bytes32`. It only has to
-  be unused for this coordinator.
-- **`rules`** must equal the round config above:
-  `(minParticipants 3, chunkDim 4, valueScaleLog2 8, thresholdPos 32768, thresholdNeg -32768, confidenceRule 1 (NONZERO), weightRule 1 (UNIFORM), challengeWindow <owner choice, blocks>)`.
-  `challengeWindow` must be greater than 0. The verifier floor used in the WorkMarket tests is 1800
-  (`contracts/test/work/WorkMarketVerifiers.t.sol:276`, `FLRoundVerifier.MIN_CHALLENGE_WINDOW`).
+- **Sender:** the FRL commit key `0x87837B667118432D88d7cc646e44fE15B2B890F6`
+  (`op://citrate-fl-coordinator/fl-coordinator.frl-commit/FRL_COMMIT_PRIVATE_KEY`). `commitRound`
+  refuses any other sender (`msg.sender != cl.coordinator`), so this key sends every later commit
+  too. Owner decision 2026-11-30: a separate key, so the WorkMarket/payout key
+  `0xd76A68A7d491FdE6404B5F2CE596382f146b398c` stays unfunded; the FRL key holds r1007 testnet gas
+  only. Core checks only the catalogue signature against `operatorAddress`, which stays `0xd76A...`.
+- **`salt`:** `keccak256("citrate-public-round/1")` =
+  `0x94f6732dd4700e5dd0a50e28ad0496e24400beee33855c1982d873866fc39fd8`.
+- **`rules`**, equal to the round config above:
+  `(minParticipants 3, chunkDim 4, valueScaleLog2 8, thresholdPos 32768, thresholdNeg -32768, confidenceRule 1 (NONZERO), weightRule 1 (UNIFORM), challengeWindow 3600)`.
   (`CONFIDENCE_NONZERO = 1`, `WEIGHT_UNIFORM = 1`, FederatedRoundLedger.sol:40-41.)
-- **Result:** `clusterId = clusterIdOf(sender, salt)` (event `ClusterRegistered`). It becomes the
-  config's `cluster_id`.
+- **`challengeWindow` is in blocks, not seconds** (`deadline = block.number + challengeWindow`,
+  FederatedRoundLedger.sol:197). The owner chose 3600 (2026-11-30) with the verifier floor of 1800
+  in mind (`FLRoundVerifier.MIN_CHALLENGE_WINDOW`, also blocks). r1007 measured 2.01 s per block
+  over 36,000 blocks on 2026-11-30, so 3600 blocks is about 2.0 hours, and one hour (about 1790
+  blocks) would fall under the floor. **The owner confirms 3600 blocks with the go.**
+- **Rules are fixed for the life of the cluster.** If L8-WP19 changes `chunk_dim`, the round needs a
+  new cluster (a new salt, for example `citrate-public-round/2`), not an edit.
+- **Calldata** (selector `0x0d036b39`, checked by `frl_send_test.py` as a golden vector):
 
-**Conflict to decide (owner):** the sender pays gas. If `registerCluster`, and every later
-`commitRound`, are sent from `0xd76A...398c`, that address needs SALT for gas. That conflicts with
-"no funding of the operator address until the contracts freeze tag". There are three options:
+```
+0x0d036b3994f6732dd4700e5dd0a50e28ad0496e24400beee33855c1982d873866fc39fd8
+  0000000000000000000000000000000000000000000000000000000000000003
+  0000000000000000000000000000000000000000000000000000000000000004
+  0000000000000000000000000000000000000000000000000000000000000008
+  0000000000000000000000000000000000000000000000000000000000008000
+  ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8000
+  0000000000000000000000000000000000000000000000000000000000000001
+  0000000000000000000000000000000000000000000000000000000000000001
+  0000000000000000000000000000000000000000000000000000000000000e10
+```
 
-- (a) a gas-only top-up of the operator address, recorded as such;
-- (b) a separate FRL coordinator key for the commits, which stays apart from the catalogue-signing
-  and WorkMarket key. Core checks only the catalogue signature against `operatorAddress`;
-- (c) wait for the freeze tag.
+- **Simulated on r1007** (2026-11-30, `eth_call` from the FRL commit address): no revert, returns
+  `clusterId 0x397c2359c0daeb9b337a0341b7d4c447ca657f89d5ef712692418ac36280a08f`, equal to
+  `clusterIdOf(0x8783...90F6, salt)`. `eth_estimateGas` 195,890.
+- **The send** (after the owner's go; the dry run is the same line without `--send`):
 
-This draft does not choose.
+```sh
+set -a; . /etc/citrate-fl-coordinator/op.env; set +a
+op run --env-file=/etc/citrate-fl-coordinator/frl.env -- \
+  /opt/frl-send/bin/python /opt/frl-send/frl-send.py --rpc https://rpc.citrate.ai --chain-id 40204 \
+  --ledger 0x25fc02fbfad9589d0dde84f858d0962bfa0253c5 \
+  --from 0x87837B667118432D88d7cc646e44fE15B2B890F6 \
+  register --salt-label citrate-public-round/1 --rules 3,4,8,32768,-32768,1,1,3600 --send
+```
+
+- **Result:** the tool checks the receipt's `ClusterRegistered` cluster id equals the simulated one.
+  It becomes the config's `cluster_id`.
 
 ## SALT amounts (1T to 1B supply scale)
 
