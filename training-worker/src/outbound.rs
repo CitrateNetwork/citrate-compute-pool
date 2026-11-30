@@ -158,7 +158,8 @@ pub fn redirect_safe_client(timeout: std::time::Duration) -> reqwest::Client {
 
 /// [`redirect_safe_client`] for member data (the coordinator path: registration, leases, the
 /// delta upload): X25519MLKEM768 ONLY, so a classical-only peer fails the handshake rather than
-/// carry a member's delta over a classical key exchange (SEC6-05).
+/// carry a member's delta over a classical key exchange on this hop (SEC6-05; the hop after a
+/// TLS-terminating proxy is the deploy's to enforce, see `tls.rs`).
 pub fn member_data_client(timeout: std::time::Duration) -> reqwest::Client {
     client_with_tls(
         timeout,

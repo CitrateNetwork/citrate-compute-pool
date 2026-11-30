@@ -8,8 +8,11 @@
 //!
 //! Two policies:
 //! - [`KxPolicy::HybridOnly`]: the coordinator path (registration, leases, the delta upload).
-//!   Member data never crosses a classical key exchange; a peer without X25519MLKEM768 fails the
-//!   handshake. fl.citrate.ai is served by Cloudflare's edge, which offers the hybrid group.
+//!   The worker-to-edge hop never uses a classical key exchange: a peer without X25519MLKEM768
+//!   fails the handshake. fl.citrate.ai is served by Cloudflare's edge, which offers the hybrid
+//!   group. The edge decrypts and re-encrypts to the origin; that hop is hybrid only when the
+//!   origin offers X25519MLKEM768 alone (deploy doc, `FL_COORDINATOR_DEPLOY.md`), which the
+//!   reroll-day checks verify before the first round (until then it is a named residual).
 //! - [`KxPolicy::PreferHybrid`]: public reads (chain RPC, hash-verified artifact downloads),
 //!   which carry no member data. X25519MLKEM768 first; a classical-only server still works
 //!   through X25519.
