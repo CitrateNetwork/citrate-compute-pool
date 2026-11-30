@@ -251,7 +251,14 @@ impl Executor {
 /// `std::env::remove_var` is only sound while the process is single-threaded
 /// (PBA-L4-010).
 fn main() -> anyhow::Result<()> {
-    let wallet = Wallet::from_env();
+    // L8-WP05: citrate-core hands the device worker key over on a pipe (CITRATE_TRAINING_KEY_FD);
+    // an operator-run worker keeps the keystore variables.
+    let wallet = match citrate_training_worker::key_pipe::from_env() {
+        Some(r) => {
+            r.map_err(|e| citrate_training_worker::wallet::WalletError::KeystoreIo(e.to_string()))
+        }
+        None => Wallet::from_env(),
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

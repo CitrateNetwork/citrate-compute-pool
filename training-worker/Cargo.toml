@@ -143,6 +143,11 @@ nat-cuda = ["nat", "nat-candle/cuda"]
 # f32 for any work that will be verified by recomputation.
 nat-metal = ["nat", "nat-candle/metal"]
 
+# L8-WP05: the worker key on an inherited pipe (`key_pipe`) checks the descriptor is open before
+# taking it (fcntl). Already in the lockfile through tokio; declared directly, Unix only.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # test-util: paused-clock tests for the long protocol deadlines.
 tokio = { workspace = true, features = ["test-util"] }

@@ -75,6 +75,7 @@ pub mod job_artifacts;
 /// declines training work rather than pretending to do it.
 #[cfg(feature = "nat")]
 pub mod job_runner;
+pub mod key_pipe;
 pub mod libp2p_transport;
 pub mod merkle;
 /// The real NAT-backed training backend. Feature-gated because it pulls Candle;

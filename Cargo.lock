@@ -725,6 +725,7 @@ dependencies = [
  "futures",
  "hex",
  "k256 0.13.4",
+ "libc",
  "libp2p",
  "nat-candle",
  "nat-data",
