@@ -78,10 +78,21 @@ fn positive(g: &Gguf, key: &str) -> Result<usize, EngineError> {
 
 fn float(g: &Gguf, key: &str) -> Result<f32, EngineError> {
     match get(g, key)? {
-        Value::F32(v) if v.is_finite() && *v > 0.0 => Ok(*v),
-        Value::F64(v) if v.is_finite() && *v > 0.0 => Ok(*v as f32),
-        _ => Err(bad(format!("{key} is not a positive finite number"))),
+        // An F64 is narrowed first, then checked: a value past f32's range becomes inf and one
+        // below its smallest positive becomes 0, and both are refused.
+        Value::F32(v) => Some(*v),
+        Value::F64(v) => Some(*v as f32),
+        _ => None,
     }
+    .filter(|v| v.is_finite() && *v > 0.0)
+    .ok_or_else(|| bad(format!("{key} is not a positive finite number")))
+}
+
+/// `a * b` for a derived tensor dim, refused by name when it overflows (header values are bound
+/// only by their own type; `head_count` appears in no tensor of its own).
+fn mul(a: u64, b: u64, what: &str) -> Result<u64, EngineError> {
+    a.checked_mul(b)
+        .ok_or_else(|| bad(format!("{what} overflows")))
 }
 
 impl Gemma4Config {
@@ -100,6 +111,14 @@ impl Gemma4Config {
         }
         let head_dim = positive(g, "gemma4.attention.key_length")?;
         let head_dim_swa = positive(g, "gemma4.attention.key_length_swa")?;
+        for (key, d) in [
+            ("gemma4.attention.key_length", head_dim),
+            ("gemma4.attention.key_length_swa", head_dim_swa),
+        ] {
+            if !d.is_multiple_of(2) {
+                return Err(bad(format!("{key} is odd, and RoPE rotates pairs")));
+            }
+        }
         if positive(g, "gemma4.attention.value_length")? != head_dim
             || positive(g, "gemma4.attention.value_length_swa")? != head_dim_swa
         {
@@ -127,6 +146,11 @@ impl Gemma4Config {
             .and_then(|t| t.dims.get(1).copied())
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| bad("token_embd.weight is missing, so the vocabulary is unknown"))?;
+        if vocab == 0 {
+            return Err(bad(
+                "token_embd.weight has 0 rows, so the vocabulary is empty",
+            ));
+        }
         Ok(Self {
             n_layer,
             n_embd: positive(g, "gemma4.embedding_length")?,
@@ -195,11 +219,16 @@ impl Gemma4Config {
             u(self.vocab),
             u(self.n_layer),
         );
+        let np = mul(
+            n,
+            p,
+            "gemma4.block_count x embedding_length_per_layer_input",
+        )?;
         let mut t = vec![
             ("token_embd.weight".to_string(), vec![e, v]),
             ("output_norm.weight".to_string(), vec![e]),
-            ("per_layer_token_embd.weight".to_string(), vec![n * p, v]),
-            ("per_layer_model_proj.weight".to_string(), vec![e, n * p]),
+            ("per_layer_token_embd.weight".to_string(), vec![np, v]),
+            ("per_layer_model_proj.weight".to_string(), vec![e, np]),
             ("per_layer_proj_norm.weight".to_string(), vec![p]),
             // Proportional RoPE frequencies for the global blocks only (global head size / 2).
             // The sliding blocks use plain RoPE and never read this tensor (WP23c2b must not
@@ -210,11 +239,13 @@ impl Gemma4Config {
             let l = self.layer(i)?;
             let hd = u(l.head_dim);
             let b = |x: &str| format!("blk.{i}.{x}.weight");
+            let q = mul(h, hd, "gemma4.attention.head_count x key_length")?;
+            let k = mul(kv, hd, "gemma4.attention.head_count_kv x key_length")?;
             for (name, dims) in [
                 ("attn_norm", vec![e]),
-                ("attn_q", vec![e, h * hd]),
+                ("attn_q", vec![e, q]),
                 ("attn_q_norm", vec![hd]),
-                ("attn_output", vec![h * hd, e]),
+                ("attn_output", vec![q, e]),
                 ("ffn_norm", vec![e]),
                 ("ffn_gate", vec![e, ff]),
                 ("ffn_up", vec![e, ff]),
@@ -229,8 +260,8 @@ impl Gemma4Config {
                 t.push((b(name), dims));
             }
             if l.owns_kv {
-                t.push((b("attn_k"), vec![e, kv * hd]));
-                t.push((b("attn_v"), vec![e, kv * hd]));
+                t.push((b("attn_k"), vec![e, k]));
+                t.push((b("attn_v"), vec![e, k]));
                 t.push((b("attn_k_norm"), vec![hd]));
             }
         }
