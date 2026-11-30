@@ -164,7 +164,9 @@ nothing to scale between the 1T and 1B supplies here. The only SALT code in this
 
 ## Host state (2026-11-30)
 
-- **Droplet:** `citrate-fl-coordinator` (id 624724795, 68.183.105.231, nyc1).
+- **Droplet:** `citrate-fl-coordinator` (id 624724795, nyc1). Its origin IP is not published (the
+  firewall takes 443 from Cloudflare only); read it with `doctl compute droplet get 624724795
+  --format PublicIPv4 --no-header`.
 - **Firewall:** `fl-coordinator`.
 - **Binary:** `citrate-training-coordinator` built from `8d74e76b`, sha256
   `b19b56882a282b465ff5bcad908cb4520e642b2011a7360a6be7870bd87fa082`.

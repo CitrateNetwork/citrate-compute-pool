@@ -2,7 +2,7 @@
 #
 # Deploy the training coordinator + artifact mirror to citrate-alf-gateway.
 #
-#   ./deploy/coordinator/deploy.sh 167.172.132.125
+#   ./deploy/coordinator/deploy.sh <citrate-alf-gateway IP>   (doctl compute droplet list)
 #
 # Idempotent: safe to re-run. It never resets the droplet's Caddyfile — a prod
 # Caddyfile is edited, never replaced — and it never touches artifacts already
