@@ -583,3 +583,43 @@ fn only_the_limit_exceeded_code_counts_as_rate_limiting() {
     assert!(!is_rate_limited(&serde_json::json!({"message": "no code"})));
     assert_eq!(RateLimitRetry::default().attempts, 10);
 }
+
+/// A loopback JSON-RPC node answering `eth_chainId` with `chain` and `eth_getCode` with `code`.
+async fn node_on(chain: &'static str, code: &'static str) -> String {
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| async move {
+            let result = match req["method"].as_str() {
+                Some("eth_chainId") => chain,
+                Some("eth_getCode") => code,
+                _ => "0x",
+            };
+            axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/")
+}
+
+#[tokio::test]
+async fn the_own_node_must_be_on_the_rounds_chain_with_its_ledger() {
+    // 40204 = 0x9d0c.
+    let good = RpcBelnap::new(node_on("0x9d0c", "0x6080").await, [0x11; 20]).expect("rpc");
+    good.check_node(40204).await.expect("same chain, ledger deployed");
+
+    let other = RpcBelnap::new(node_on("0x1", "0x6080").await, [0x11; 20]).expect("rpc");
+    match other.check_node(40204).await {
+        Err(RoundError::Node(m)) => assert!(m.contains("chain 1"), "{m}"),
+        r => panic!("a node on another chain must be refused: {r:?}"),
+    }
+
+    let empty = RpcBelnap::new(node_on("0x9d0c", "0x").await, [0x11; 20]).expect("rpc");
+    match empty.check_node(40204).await {
+        Err(RoundError::Node(m)) => assert!(m.contains("no code"), "{m}"),
+        r => panic!("a node without the round's ledger must be refused: {r:?}"),
+    }
+}
