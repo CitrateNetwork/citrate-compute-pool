@@ -565,7 +565,7 @@ fn quick_retry(attempts: u32) -> RateLimitRetry {
 #[tokio::test]
 async fn a_rate_limited_eth_call_is_retried_until_the_node_answers() {
     let (url, calls) = limited_node(3, vec![7, 8, 9]).await;
-    let b = RpcBelnap::new(url, [0x11; 20]).expect("rpc").with_retry(quick_retry(5));
+    let b = RpcBelnap::new(url, [0x11; 20]).expect("rpc").checked_for_tests().with_retry(quick_retry(5));
     assert_eq!(b.aggregate(&[1, 2, 3]).await.expect("aggregate"), vec![7, 8, 9]);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
@@ -573,7 +573,7 @@ async fn a_rate_limited_eth_call_is_retried_until_the_node_answers() {
 #[tokio::test]
 async fn a_node_that_keeps_rate_limiting_fails_the_round_after_the_last_try() {
     let (url, calls) = limited_node(usize::MAX, vec![1]).await;
-    let b = RpcBelnap::new(url, [0x11; 20]).expect("rpc").with_retry(quick_retry(3));
+    let b = RpcBelnap::new(url, [0x11; 20]).expect("rpc").checked_for_tests().with_retry(quick_retry(3));
     match b.aggregate(&[1]).await {
         Err(RoundError::Node(m)) => assert!(m.contains("still rate limiting after 3 tries"), "{m}"),
         other => panic!("expected a node error, got {other:?}"),
