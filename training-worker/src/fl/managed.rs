@@ -244,6 +244,9 @@ pub struct ManagedWorker {
     /// The lease in flight and its round, for the steps that name only the job.
     current: parking_lot::Mutex<Option<(String, Option<String>)>>,
     stop_recorded: std::sync::atomic::AtomicBool,
+    /// SEC6-11: local paths replaced by a label in every event detail (core reads the events
+    /// file into the app): the dataset mount and the worker store.
+    private_paths: Vec<(String, &'static str)>,
 }
 
 fn round_of(job: &JobSpec) -> Option<String> {
@@ -279,7 +282,24 @@ impl ManagedWorker {
             events,
             current: parking_lot::Mutex::new(None),
             stop_recorded: std::sync::atomic::AtomicBool::new(false),
+            private_paths: [
+                (&cfg.dataset_mount, "<dataset mount>"),
+                (&cfg.store, "<worker store>"),
+            ]
+            .into_iter()
+            .map(|(p, label)| (p.display().to_string(), label))
+            .filter(|(p, _)| !p.is_empty())
+            .collect(),
         }
+    }
+
+    /// `detail` with every private path replaced by its label (SEC6-11).
+    fn scrub(&self, detail: &str) -> String {
+        self.private_paths
+            .iter()
+            .fold(detail.to_string(), |d, (p, label)| {
+                d.replace(p.as_str(), label)
+            })
     }
 
     fn emit(
@@ -290,7 +310,8 @@ impl ManagedWorker {
         lease: Option<&str>,
         delta: Option<String>,
     ) {
-        if let Err(e) = self.events.emit(kind, round, detail, lease, delta) {
+        let detail = self.scrub(detail);
+        if let Err(e) = self.events.emit(kind, round, &detail, lease, delta) {
             tracing::warn!(error = %e, events = %self.events.path().display(), "could not write a worker event");
         }
     }
