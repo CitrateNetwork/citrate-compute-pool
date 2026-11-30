@@ -1,5 +1,6 @@
 //! Round configuration, the `lora_delta` job payload and the signed worker
-//! result (FL_ROUND_V1 §2–§3).
+//! result (FL_ROUND_V1 §2–§3, as amended by FL_ROUND_V2: the config carries a
+//! per-member L2 clip bound and hashes under the `/2` domain; SEC6-01).
 //!
 //! The config is cluster-scoped: it names the ledger and cluster it belongs to,
 //! the roster of device keys that may contribute, and every rule the aggregate
@@ -12,7 +13,10 @@ use super::belnap::{ChunkRules, ConfidenceRule, WeightRule, MAX_DIM, MAX_N};
 use super::{hexser, keccak, Addr, B32};
 
 pub const TASK_LORA_DELTA: &str = "lora_delta";
-pub const CONFIG_DOMAIN: &[u8] = b"citrate-fl-round-config/1";
+/// FL_ROUND_V2 (SEC6-01): `/2` because the packing gained `clip_l2`. A v1 config has no clip
+/// bound, does not parse, and is never accepted (lead decision 2026-11-30: no round ran on v1 and
+/// the network rerolls with 0.6.0).
+pub const CONFIG_DOMAIN: &[u8] = b"citrate-fl-round-config/2";
 pub const ROUND_DOMAIN: &[u8] = b"citrate-fl-round-key/1";
 pub const DELTA_DOMAIN: &[u8] = b"citrate-fl-delta/1";
 
@@ -54,6 +58,10 @@ pub struct RoundConfig {
     pub weight: WeightRule,
     /// Largest delta (in values) a participant may submit.
     pub max_values: u64,
+    /// FL_ROUND_V2 (SEC6-01): the largest L2 norm of a participant's delta on the Q16 grid
+    /// (after the `2^value_scale_log2` scaling). The worker clips to it before committing; the
+    /// coordinator and a replay exclude any delta above it.
+    pub clip_l2: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -76,6 +84,8 @@ pub enum ConfigError {
     Thresholds,
     #[error("max_values must be positive")]
     MaxValues,
+    #[error("clip_l2 must be positive")]
+    ClipL2,
     #[error("{0} is zero")]
     Zero(&'static str),
 }
@@ -130,10 +140,14 @@ impl RoundConfig {
         if self.max_values == 0 {
             return Err(ConfigError::MaxValues);
         }
+        if self.clip_l2 == 0 {
+            return Err(ConfigError::ClipL2);
+        }
         Ok(())
     }
 
-    /// `keccak256` over the packed fields (FL_ROUND_V1 §2). Registered on chain
+    /// `keccak256` over the packed fields (FL_ROUND_V1 §2, with `be64(clip_l2)` appended and the
+    /// `/2` domain, FL_ROUND_V2). Registered on chain
     /// for the cluster and snapshotted into every round record.
     pub fn config_hash(&self) -> B32 {
         let roster: Vec<u8> = self.roster.iter().flatten().copied().collect();
@@ -153,6 +167,7 @@ impl RoundConfig {
             &self.max_values.to_be_bytes(),
             &(self.roster.len() as u32).to_be_bytes(),
             &roster,
+            &self.clip_l2.to_be_bytes(),
         ])
     }
 

@@ -245,3 +245,53 @@ fn a_header_only_artifact_decodes_to_no_values() {
     assert_eq!(bytes.len(), HEADER_LEN);
     assert_eq!(Artifact::decode(&bytes, 0).expect("decode"), a);
 }
+
+// FL_ROUND_V2 (SEC6-01): per-member L2 clipping on the Q16 grid, exact integer arithmetic.
+
+fn sumsq(v: &[i64]) -> u128 {
+    v.iter().map(|x| (i128::from(*x) * i128::from(*x)) as u128).sum()
+}
+
+#[test]
+fn the_l2_check_is_exact_at_the_boundary() {
+    assert!(within_l2(&[3, 4], 5));
+    assert!(within_l2(&[-3, -4], 5));
+    assert!(!within_l2(&[3, 4], 4));
+    assert!(within_l2(&[], 1));
+    // No overflow at the largest values the grid allows.
+    let big = vec![1i64 << 46; 4096];
+    assert!(within_l2(&big, u64::MAX));
+    assert!(within_l2(&big, 1u64 << 52));
+    assert!(!within_l2(&big, (1u64 << 52) - 1));
+    assert!(!within_l2(&[i64::MIN, i64::MIN, i64::MIN, i64::MIN], u64::MAX));
+}
+
+#[test]
+fn a_delta_inside_the_bound_is_unchanged_by_clipping() {
+    let mut v = vec![3, -4, 0, 12];
+    clip_l2(&mut v, 13);
+    assert_eq!(v, vec![3, -4, 0, 12]);
+}
+
+#[test]
+fn an_over_bound_delta_is_scaled_inside_the_bound_keeping_its_direction() {
+    let mut v = vec![3_000_000, -4_000_000, 0, 0];
+    clip_l2(&mut v, 1_000_000);
+    assert!(sumsq(&v) <= 1_000_000u128 * 1_000_000);
+    // Scaled by 1/5.
+    assert_eq!(v, vec![600_000, -800_000, 0, 0]);
+    // One more unit of norm: the divisor is the norm rounded UP, so the result truncates down.
+    let mut u = vec![3_000_000, -4_000_000, 0, 1];
+    clip_l2(&mut u, 1_000_000);
+    assert_eq!(u, vec![599_999, -799_999, 0, 0]);
+    assert!(sumsq(&u) <= 1_000_000u128 * 1_000_000);
+    // Deterministic: the same input clips to the same output.
+    let mut w = vec![3_000_000, -4_000_000, 0, 0];
+    clip_l2(&mut w, 1_000_000);
+    assert_eq!(v, w);
+    // Huge values clip without overflow and land inside the bound.
+    let mut big = vec![1i64 << 46; 4096];
+    clip_l2(&mut big, 1 << 30);
+    assert!(sumsq(&big) <= (1u128 << 60));
+    assert!(big.iter().all(|x| *x > 0));
+}

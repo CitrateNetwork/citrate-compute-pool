@@ -61,6 +61,7 @@ the roster exist. They are never chosen by hand.
 | `confidence` | `Nonzero` | approved (test default) | `fl_round_tests.rs:208`; FRL accepts only `CONFIDENCE_NONZERO` |
 | `weight` | `Uniform` | approved (test default) | `fl_round_tests.rs:209`; FRL accepts only `WEIGHT_UNIFORM` |
 | `max_values` | `4538368` | approved (lead, owner-delegated, 2026-11-30), **see note 2** | the start adapter's exact value count |
+| `clip_l2` | `268435456` (2^28) | **draft** until L8-WP19 measures honest update norms, **see note 3** | FL_ROUND_V2 (citrate-chain `docs/fl/FL_ROUND_V2.md`), SEC6-01 lead decision 2026-11-30 |
 
 **Note 1, `chunk_dim`.** FRL bounds `participants x chunk_dim` at `MAX_CHUNK_CELLS = 4096`
 (`FederatedRoundLedger.sol` `registerCluster` and `commitRound`). The bound trades the largest
@@ -77,6 +78,15 @@ measure in the WP19 two-machine round before any value goes live.
 `attn_q,attn_v` adapter on E4B has 4,538,368 values, so the test default of `65536` would refuse
 every honest submission. Proposed: `4538368`, the start adapter's exact value count (the adapter
 layout is fixed by the start adapter). Approved 2026-11-30.
+
+**Note 3, `clip_l2`.** Round configs are FL_ROUND_V2: each member's delta is clipped on the
+device to this L2 norm (on the Q16 grid, after the `2^value_scale_log2` scaling) and the
+coordinator excludes any delta above it; a v1 config (no `clip_l2`) is refused. With
+`value_scale_log2 = 8` one adapter unit is `2^24` on the grid, so `2^28` is an L2 norm of 16 in
+the adapter's own units over all 4,538,368 values. An honest rank 16 update with a typical
+per-value change near `1e-3` has a norm near `2^25`, eight times below the bound, so the bound
+only bites on an outlier. WP19 measures real norms on the two-machine round before the value is
+approved.
 
 ## The round file (`RoundMeta`)
 

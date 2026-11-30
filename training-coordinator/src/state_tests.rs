@@ -1816,6 +1816,7 @@ fn lora_round(roster: &[u8], ordinal: u64) -> citrate_training_worker::fl::round
             confidence: ConfidenceRule::Nonzero,
             weight: WeightRule::Uniform,
             max_values: 1 << 20,
+            clip_l2: 1 << 40,
         },
         ordinal,
     )
