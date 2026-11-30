@@ -35,6 +35,9 @@ tokio = { workspace = true }
 
 # HTTP client for /pool-infer dispatch + JSON-RPC
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# SEC6-05c: every outbound dial uses the workspace TLS policy (aws-lc-rs, TLS 1.3 only,
+# X25519MLKEM768 first).
+citrate-pq-tls = { path = "../pq-tls" }
 
 # Serialization
 serde = { workspace = true }
