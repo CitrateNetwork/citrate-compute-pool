@@ -484,12 +484,36 @@ async fn recomputed_roots_match_an_honest_bundle_and_expose_an_edited_one() {
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+/// SEC6-01 (lead decision 2026-11-30): members' rows go only to the coordinator's OWN node, the
+/// same 0x0110 precompile a challenge replays, never to an operator-named or third-party RPC.
 #[test]
-fn the_node_url_follows_the_outbound_policy() {
-    assert!(RpcBelnap::new("http://127.0.0.1:8545", [1; 20]).is_ok());
-    assert!(RpcBelnap::new("https://rpc.example", [1; 20]).is_ok());
-    assert!(RpcBelnap::new("http://203.0.113.7:8545", [1; 20]).is_err());
-    assert!(RpcBelnap::new("ftp://x", [1; 20]).is_err());
+fn aggregation_runs_only_on_the_coordinators_own_loopback_node() {
+    for ok in [
+        "http://127.0.0.1:8545",
+        "http://127.0.0.1:8545/",
+        "http://localhost:8545",
+        "http://[::1]:8545",
+        "https://127.0.0.1:8545",
+    ] {
+        assert!(RpcBelnap::new(ok, [1; 20]).is_ok(), "{ok} is the coordinator's own node");
+    }
+    for refused in [
+        "https://rpc.example",
+        "https://rpc.citrate.ai",
+        "http://203.0.113.7:8545",
+        "http://10.0.0.2:8545",
+        "http://localhost.evil.example:8545",
+        "http://127.0.0.1.nip.io:8545",
+        "http://user@203.0.113.7:8545",
+        "ftp://127.0.0.1",
+        "not a url",
+    ] {
+        match RpcBelnap::new(refused, [1; 20]) {
+            Err(RoundError::Node(m)) => assert!(m.contains("own node"), "{refused}: {m}"),
+            Err(e) => panic!("{refused}: wrong error {e}"),
+            Ok(_) => panic!("{refused} must be refused: rows would leave the coordinator"),
+        }
+    }
 }
 
 /// A loopback JSON-RPC node that answers the first `limited` calls with a rate-limit error
