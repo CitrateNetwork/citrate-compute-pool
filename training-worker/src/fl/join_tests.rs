@@ -52,6 +52,7 @@ fn draft() -> RoundConfig {
         confidence: ConfidenceRule::Nonzero,
         weight: WeightRule::Uniform,
         max_values: 1 << 22,
+        clip_l2: 1 << 40,
     }
 }
 

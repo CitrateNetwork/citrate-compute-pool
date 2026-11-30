@@ -106,6 +106,7 @@ fn fixture(tag: &str) -> Fixture {
         confidence: ConfidenceRule::Nonzero,
         weight: WeightRule::Uniform,
         max_values: 1 << 20,
+        clip_l2: 1 << 40,
     };
     let device = DeviceConfig {
         store: dir.join("store"),
@@ -597,4 +598,22 @@ fn characterization_decline_reasons_are_unchanged() {
     for (e, want) in cases {
         assert_eq!(e.to_string(), want);
     }
+}
+
+/// FL_ROUND_V2 (SEC6-01): the worker clips its delta to the round's L2 bound before it commits
+/// to the root, so what it signs is already inside the bound.
+#[tokio::test]
+async fn the_worker_clips_its_delta_to_the_rounds_bound_before_the_root() {
+    let mut f = fixture("clip");
+    // Every lora_b value moves by 0.5 * 2^8 on the Q16 grid: 8 values of 2^23, norm 2^23 * sqrt(8).
+    f.cfg.clip_l2 = 1 << 23;
+    let out = runner(&f, step(0.5)).run(&job(&f.cfg)).await.expect("run");
+    let art = Artifact::decode(&out.artifact, f.cfg.max_values).expect("decode");
+    assert!(delta::within_l2(&art.values, f.cfg.clip_l2));
+    assert_eq!(&art.values[..8], &[0; 8]);
+    // 2^23 * 2^23 / ceil(2^23 * sqrt 8), truncated: every moved value the same, none zero.
+    let want = ((1i128 << 46) / 23_726_567) as i64;
+    assert_eq!(&art.values[8..], &[want; 8]);
+    assert_eq!(delta::delta_root(&art.values, 4).expect("root"), out.result.delta_root);
+    let _ = std::fs::remove_dir_all(&f.dir);
 }

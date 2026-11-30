@@ -126,6 +126,59 @@ pub fn compute(start: &Adapter, trained: &Adapter, scale_log2: u8) -> Result<Vec
     Ok(out)
 }
 
+/// `Σ v²` over a delta, exact (saturating at `u128::MAX`, far above any `clip_l2²`).
+pub fn sum_sq(values: &[i64]) -> u128 {
+    values.iter().fold(0u128, |acc, v| {
+        let a = u128::from(v.unsigned_abs());
+        acc.saturating_add(a * a)
+    })
+}
+
+/// Is the delta's L2 norm at most `bound` (FL_ROUND_V2 clip)? Exact integer comparison of
+/// `Σ v²` with `bound²`, so the worker, the coordinator and a replay agree to the unit.
+pub fn within_l2(values: &[i64], bound: u64) -> bool {
+    let b = u128::from(bound);
+    sum_sq(values) <= b * b
+}
+
+/// `⌈√n⌉`.
+fn ceil_sqrt(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let bits = 128 - n.leading_zeros();
+    let mut x: u128 = 1 << bits.div_ceil(2);
+    loop {
+        let y = (x + n / x) / 2;
+        if y >= x {
+            break;
+        }
+        x = y;
+    }
+    if x * x < n {
+        x + 1
+    } else {
+        x
+    }
+}
+
+/// Clip a delta to L2 norm `bound` in place (FL_ROUND_V2, SEC6-01): unchanged when it is
+/// within the bound, else every value becomes `v · bound / ⌈‖v‖⌉`, truncated toward zero, which
+/// keeps the direction and lands at or below the bound. Deterministic integer arithmetic.
+pub fn clip_l2(values: &mut [i64], bound: u64) {
+    if within_l2(values, bound) {
+        return;
+    }
+    let norm = ceil_sqrt(sum_sq(values));
+    let b = u128::from(bound);
+    for v in values.iter_mut() {
+        // |v| ≤ 2^63 and b < 2^64, so the product fits; b < norm, so the quotient ≤ |v|.
+        let q = u128::from(v.unsigned_abs()) * b / norm;
+        let q = i64::try_from(q).unwrap_or(i64::MAX);
+        *v = if *v < 0 { -q } else { q };
+    }
+}
+
 /// The start adapter plus an aggregated delta, back in the start adapter's own
 /// tensor order. `agg` is Q16 raw, scaled by `2^scale_log2`.
 pub fn merge(start: &Adapter, agg: &[i64], scale_log2: u8) -> Result<Vec<Vec<f32>>, DeltaError> {

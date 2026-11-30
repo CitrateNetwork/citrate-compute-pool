@@ -19,6 +19,7 @@ fn config(cluster: u8) -> RoundConfig {
         confidence: ConfidenceRule::Nonzero,
         weight: WeightRule::Uniform,
         max_values: 16,
+        clip_l2: 1 << 40,
     }
 }
 
