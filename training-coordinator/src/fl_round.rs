@@ -146,7 +146,8 @@ impl RpcBelnap {
     }
 
     async fn call(&self, method: &str, params: serde_json::Value) -> Result<String, RoundError> {
-        let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let body =
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
         let res: serde_json::Value = self
             .http
             .post(&self.rpc)
