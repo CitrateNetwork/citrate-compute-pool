@@ -1,0 +1,22 @@
+{
+  "binding_digest": "0x24adf1eca1769dc5f7cc6926321e3b26a9eb990586629fcbd75f64d9c75179b2",
+  "device_key_preimage": "citrate-fl-join/1 test vector device key",
+  "join_digest": "0x5a60d97a3fcb648981459633442c234db530bb2f05fae672f508ccd4d3907706",
+  "note": "L8-WP05 join file v1 test vector; each key is keccak256 of its preimage. Test only.",
+  "request": {
+    "binding": {
+      "market": "0x4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+      "signature": "0xa529f21a82515b1ba0b9bef01ef64231b2f092274e42d3ef729a39ada81d53a8098381bddc66ba26687fc5c17a1a8d91bd5874a0f1b3558028724e6180423e791b",
+      "wallet": "0xd46a946b58da72206a05abf2c94abedb760e02fb"
+    },
+    "chain_id": 40204,
+    "cluster_id": "0x3939393939393939393939393939393939393939393939393939393939393939",
+    "device": "0x0a539c5fc81b85bb659854d6da1da3e613d5b517",
+    "issued_at": 1764460800,
+    "label": "qa-device-1",
+    "ledger": "0x2525252525252525252525252525252525252525",
+    "signature": "0x873160423a437ff9e42e456a0f81bbf7aa133c5451ae23b06f5d707c9ce7126b239ca65e4cd97db33293d0387e8c645777eb8e1919a9188b868609718f4011ca00",
+    "v": 1
+  },
+  "wallet_key_preimage": "citrate-fl-join/1 test vector wallet key"
+}

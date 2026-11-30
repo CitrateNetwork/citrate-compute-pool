@@ -32,6 +32,11 @@ path = "src/bin/coop_worker.rs"
 name = "citrate-fl-dataset"
 path = "src/bin/fl_dataset.rs"
 
+# L8-WP05: a device's signed request to be on a round's roster.
+[[bin]]
+name = "citrate-fl-join"
+path = "src/bin/fl_join.rs"
+
 [dependencies]
 tokio = { workspace = true }
 async-trait = { workspace = true }
