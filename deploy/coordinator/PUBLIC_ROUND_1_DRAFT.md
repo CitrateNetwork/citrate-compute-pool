@@ -2,7 +2,7 @@
 created: 2026-11-30T01:45:00Z
 branch: docs/v60-l8-wp25-round-config-draft
 author: Larry Klosowski (L8 lane, Claude Opus 5.5)
-status: DRAFT, NOT LIVE. No round file, job file or config is on any host. The coordinator does not start until the three items in "Waits on" are done and the owner (or the lead, by owner delegation) approves the final values.
+status: DRAFT, NOT LIVE. Round 1 starts on the new (TOK1B) chain after the 0.6.0 reroll, not on r1007. No round file, job file or config is on any host. The coordinator does not start until the three items in "Waits on" are done and the owner (or the lead, by owner delegation) approves the final values.
 wp: L8-WP25 (AR-E11.2, F-18)
 approved_by: Claude lead, owner-delegated, 2026-11-30 ~01:40Z (codex/LOG.md), for the values marked "approved"
 ---
@@ -21,13 +21,22 @@ There are two files:
 - **The round file** (`RoundMeta`, `training-coordinator/src/fl_catalog.rs:90`, a JSON array). It is
   loaded through `CITRATE_COORDINATOR_FL_ROUNDS`.
 
+## Where round 1 runs (owner, 2026-11-30)
+
+Round 1 starts on the **new chain**, after the 0.6.0 release on the TOK1B genesis, not on r1007.
+The owner's three devices are its roster. On r1007 the coordinator stays disabled and no interim
+round runs. The start sequence is the reroll-day checklist in `FL_COORDINATOR_DEPLOY.md` section 7.
+
+The r1007 values below (ledger address, cluster id, simulation) are a rehearsal: they show the
+call is well formed and the rules pass `registerCluster`. The new chain's values replace them on
+reroll day.
+
 ## Waits on (the first start needs all three)
 
-1. **`cluster_id`**: the `registerCluster` transaction below, sent from the FRL commit key after the
-   owner's go (relayed by the lead). Not sent yet.
-2. **`roster`**: a fixed roster of real device worker keys, at least `min_participants`. There is no
-   fake or placeholder roster. A real open round needs the device worker keys and join admission of
-   L8-WP05 (private).
+1. **`cluster_id`**: the `registerCluster` transaction below, sent on the new chain from the FRL
+   commit key after the owner's go (relayed by the lead). It is **not** sent on r1007.
+2. **`roster`**: the owner's three devices' worker keys (L8-WP05, private), strictly ascending. No
+   fake or placeholder roster.
 3. ~~Cloudflare step 3~~: done 2026-11-30 (Full strict rule for this host, Origin CA certificate,
    Caddy running; see `FL_COORDINATOR_DEPLOY.md` step 3).
 
@@ -164,7 +173,9 @@ nothing to scale between the 1T and 1B supplies here. The only SALT code in this
 
 ## Host state (2026-11-30)
 
-- **Droplet:** `citrate-fl-coordinator` (id 624724795, 68.183.105.231, nyc1).
+- **Droplet:** `citrate-fl-coordinator` (id 624724795, nyc1). Its origin IP is not published (the
+  firewall takes 443 from Cloudflare only); read it with `doctl compute droplet get 624724795
+  --format PublicIPv4 --no-header`.
 - **Firewall:** `fl-coordinator`.
 - **Binary:** `citrate-training-coordinator` built from `8d74e76b`, sha256
   `b19b56882a282b465ff5bcad908cb4520e642b2011a7360a6be7870bd87fa082`.

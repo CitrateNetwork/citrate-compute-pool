@@ -4,6 +4,7 @@
 //! unsigned intent for the operator's ceremony.
 //!
 //! ```text
+//! citrate-fl-round roster       --config draft.json --market 0x… --joins a.json,b.json,c.json
 //! citrate-fl-round config-hash  --config round.json [--ordinal N]
 //! citrate-fl-round jobs         --config round.json --ordinal N [--lease-secs S]
 //!                               [--data-class C]
@@ -16,6 +17,12 @@
 //! citrate-fl-round roots        --bundle bundle.json
 //! citrate-fl-round intent       --bundle bundle.json
 //! ```
+//!
+//! `roster` reads the operator's draft config (every field but the roster, which is `[]`) and the
+//! devices' join files, checks both signatures in each (the device key's, and the member wallet's
+//! binding to it) and that each file names the draft's chain, ledger and cluster, the network's
+//! WorkMarket (`--market`) and a different device, and prints the completed config with
+//! the roster strictly ascending. It refuses fewer than three devices.
 //!
 //! `roots` recomputes a bundle's roots and record digest from its leaves (it
 //! does not trust the ones the bundle states); `intent` prints the unsigned
@@ -32,6 +39,7 @@ use citrate_training_coordinator::fl_round::{
 use citrate_training_coordinator::job::{Capability, JobSpec};
 use citrate_training_coordinator::store::Store;
 use citrate_training_worker::fl::gguf::{self, Adapter, OutTensor, Value};
+use citrate_training_worker::fl::join::{build_roster, JoinRequest, MAX_JOIN_FILE_BYTES};
 use citrate_training_worker::fl::manifest_v1::valid_data_class;
 use citrate_training_worker::fl::round::{LoraDeltaPayload, RoundConfig};
 use citrate_training_worker::fl::{hex0x, sha256};
@@ -73,6 +81,50 @@ fn load_config(path: &str) -> anyhow::Result<RoundConfig> {
     let cfg: RoundConfig = serde_json::from_str(&raw).with_context(|| format!("parse {path}"))?;
     cfg.validate().map_err(|e| anyhow!("{path}: {e}"))?;
     Ok(cfg)
+}
+
+/// The completed round config from a draft and the devices' join files (L8-WP05).
+fn roster(m: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    let path = need(m, "config")?;
+    let raw = std::fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+    // Not validated yet: a draft has no roster, which is what this step fills in.
+    let mut cfg: RoundConfig =
+        serde_json::from_str(&raw).with_context(|| format!("parse {path}"))?;
+    if !cfg.roster.is_empty() {
+        bail!("{path} already has a roster; start from a draft whose roster is []");
+    }
+    let mut requests = Vec::new();
+    for f in need(m, "joins")?
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let len = std::fs::metadata(f)
+            .with_context(|| format!("read {f}"))?
+            .len();
+        if len > MAX_JOIN_FILE_BYTES {
+            bail!("{f} is {len} bytes; a join file is at most {MAX_JOIN_FILE_BYTES}");
+        }
+        let body = std::fs::read_to_string(f).with_context(|| format!("read {f}"))?;
+        let r: JoinRequest =
+            serde_json::from_str(&body).with_context(|| format!("{f} is not a join file"))?;
+        eprintln!(
+            "{f}: device {} ({:?}), member wallet {}",
+            hex0x(&r.device),
+            r.label,
+            hex0x(&r.binding.wallet)
+        );
+        requests.push(r);
+    }
+    let market = citrate_training_worker::fl::parse_hex::<20>(need(m, "market")?)
+        .map_err(|e| anyhow!("--market: {e}"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    cfg.roster = build_roster(&cfg, &market, &requests, now).map_err(|e| anyhow!("roster: {e}"))?;
+    cfg.validate()
+        .map_err(|e| anyhow!("the completed config: {e}"))?;
+    print(&cfg)
 }
 
 fn print(v: &impl serde::Serialize) -> anyhow::Result<()> {
@@ -191,6 +243,7 @@ fn init_adapter(m: &BTreeMap<String, String>) -> anyhow::Result<()> {
 async fn main() -> anyhow::Result<()> {
     let (cmd, m) = args()?;
     match cmd.as_str() {
+        "roster" => roster(&m),
         "config-hash" => {
             let cfg = load_config(need(&m, "config")?)?;
             let ordinal: u64 = m

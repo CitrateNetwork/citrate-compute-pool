@@ -36,9 +36,9 @@ GOLDEN = (
 
 
 class FakeRpc:
-    def __init__(self, chain=40204, balance=10**18, revert=False, log_cluster=CLUSTER):
+    def __init__(self, chain=40204, balance=10**18, revert=False, log_cluster=CLUSTER, code="0x6080", status="0x1"):
         self.chain, self.balance, self.revert, self.sent, self.calls = chain, balance, revert, [], []
-        self.log_cluster = log_cluster
+        self.log_cluster, self.code, self.status = log_cluster, code, status
 
     def __call__(self, url):
         return self.rpc
@@ -48,7 +48,7 @@ class FakeRpc:
         if method == "eth_chainId":
             return hex(self.chain)
         if method == "eth_getCode":
-            return "0x6080"
+            return self.code
         if method == "eth_call":
             if self.revert:
                 raise fs.Refused("eth_call: execution reverted")
@@ -66,7 +66,7 @@ class FakeRpc:
             return "0x" + "ab" * 32
         if method == "eth_getTransactionReceipt":
             topic = "0x" + keccak(text=fs.CLUSTER_REGISTERED_SIG).hex()
-            return {"status": "0x1", "blockNumber": "0x10", "gasUsed": "0x2fd32",
+            return {"status": self.status, "blockNumber": "0x10", "gasUsed": "0x2fd32",
                     "logs": [{"address": LEDGER, "topics": [topic, self.log_cluster, "0x" + "00" * 32]}]}
         raise AssertionError(method)
 
@@ -122,6 +122,22 @@ class FrlSend(unittest.TestCase):
         code, out = self.go(base() + ["register", "--salt-label", "citrate-public-round/1", "--rules", RULES, "--send"], rpc)
         self.assertEqual(code, 2)
         self.assertIn("does not match the simulated cluster id", out)
+
+    def test_a_ledger_with_no_code_is_refused_before_signing(self):
+        rpc = FakeRpc(code="0x")
+        os.environ[fs.KEY_ENV] = TEST_KEY
+        code, out = self.go(base() + ["register", "--salt-label", "x", "--rules", RULES, "--send"], rpc)
+        self.assertEqual(code, 2)
+        self.assertIn("no code at the ledger", out)
+        self.assertEqual(rpc.sent, [])
+
+    def test_a_reverted_receipt_is_a_failure(self):
+        rpc = FakeRpc(status="0x0")
+        os.environ[fs.KEY_ENV] = TEST_KEY
+        code, out = self.go(base() + ["register", "--salt-label", "citrate-public-round/1", "--rules", RULES, "--send"], rpc)
+        self.assertEqual(code, 2)
+        self.assertIn("reverted", out)
+        self.assertNotIn("clusterId", out)
 
     def test_a_key_for_another_address_is_refused_before_signing(self):
         rpc = FakeRpc()

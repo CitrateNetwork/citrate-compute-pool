@@ -1,11 +1,12 @@
 # Deploying the coordinator and the artifact mirror
 
-Target: **`citrate-alf-gateway`** (`167.172.132.125`) — already provisioned, already
+Target: **`citrate-alf-gateway`** (IP: `doctl compute droplet list --format Name,PublicIPv4`; not written
+here) — already provisioned, already
 running Caddy, and the ALF planset designates it for exactly these endpoints
 (`01_SCOPE_OF_WORK.md`: *"alf-gateway on DO droplet … gather status"*).
 
 ```sh
-./deploy/coordinator/deploy.sh 167.172.132.125
+./deploy/coordinator/deploy.sh <citrate-alf-gateway IP>
 ```
 
 Idempotent. Re-running rebuilds, restarts, and skips artifacts already staged.
@@ -59,8 +60,8 @@ this cannot be scripted from here. Both records now exist.
 
 | type | name | content | proxy |
 |---|---|---|---|
-| A | `coordinator` | `167.172.132.125` | **DNS only (grey)** |
-| A | `mirror` | `167.172.132.125` | **DNS only (grey)** |
+| A | `coordinator` | `<citrate-alf-gateway IP>` | **DNS only (grey)** |
+| A | `mirror` | `<citrate-alf-gateway IP>` | **DNS only (grey)** |
 
 **Grey cloud, not orange.** A proxied record breaks Caddy's HTTP-01 challenge so
 no certificate is issued, and it would push 2.4 GB of artifact traffic through
