@@ -10,8 +10,8 @@ use axum::http::{Request, StatusCode};
 use citrate_training_coordinator::api::{lease_digest, router, Coordinator};
 use citrate_training_coordinator::fl_catalog::{
     adapter_fetch_digest, catalog_router, recover_envelope, round_dir, Catalog, OperatorSigner,
-    RoundKind, RoundMeta, ADAPTER_SHA_HEADER, FETCH_SIG_HEADER, FETCH_TS_HEADER,
-    FETCH_WINDOW_SECS, RECORD_DIGEST_HEADER,
+    RoundKind, RoundMeta, ADAPTER_SHA_HEADER, FETCH_SIG_HEADER, FETCH_TS_HEADER, FETCH_WINDOW_SECS,
+    RECORD_DIGEST_HEADER,
 };
 use citrate_training_coordinator::fl_round::{
     recompute_roots, Bundle, BundleParticipant, Exclusion, BUNDLE_VERSION,
@@ -902,7 +902,10 @@ async fn a_group_rounds_adapter_goes_only_to_a_roster_signed_fetch() {
     let wrong = Request::builder()
         .uri(&uri)
         .header(FETCH_TS_HEADER, ts.to_string())
-        .header(FETCH_SIG_HEADER, sig(&wallet(2), &adapter_fetch_digest(&other, ts)))
+        .header(
+            FETCH_SIG_HEADER,
+            sig(&wallet(2), &adapter_fetch_digest(&other, ts)),
+        )
         .body(Body::empty())
         .expect("request");
     assert_eq!(
