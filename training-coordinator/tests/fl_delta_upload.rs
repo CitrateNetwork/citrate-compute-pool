@@ -204,7 +204,12 @@ async fn the_leaseholder_places_its_delta_under_its_hash() {
         .expect("put");
     assert_eq!(r.status(), StatusCode::CREATED);
     // SEC6-05: sealed at rest; it opens, for this round and worker, to exactly the bytes sent.
-    let raw = std::fs::read(e.store.path_of(&sha)).expect("stored");
+    let raw = std::fs::read(e.store.path_of(
+        &e.cfg.round_id(0),
+        &w1.address().to_fixed_bytes(),
+        &sha,
+    ))
+    .expect("stored");
     assert_eq!(&raw[..4], b"CPS1");
     assert_ne!(raw, bytes);
     let stored = e
@@ -232,7 +237,10 @@ async fn someone_who_does_not_hold_the_lease_is_refused() {
         .await
         .expect("put");
     assert_eq!(r.status(), StatusCode::CONFLICT);
-    assert!(!e.store.path_of(&sha).exists());
+    assert!(!e
+        .store
+        .path_of(&e.cfg.round_id(0), &w2.address().to_fixed_bytes(), &sha)
+        .exists());
     let _ = std::fs::remove_dir_all(&e.dir);
 }
 
@@ -247,7 +255,10 @@ async fn bytes_that_do_not_hash_to_the_path_are_refused_and_not_kept() {
         .await
         .expect("put");
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(!e.store.path_of(&wrong).exists());
+    assert!(!e
+        .store
+        .path_of(&e.cfg.round_id(0), &w1.address().to_fixed_bytes(), &wrong)
+        .exists());
     assert_eq!(
         std::fs::read_dir(e.store.dir()).expect("dir").count(),
         0,

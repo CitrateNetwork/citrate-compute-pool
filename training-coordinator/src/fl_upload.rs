@@ -137,7 +137,7 @@ async fn upload(
         .unwrap_or(u64::MAX);
     let cap = round_cap.min(store.max_bytes);
 
-    if store.contains(&sha) {
+    if store.contains(&payload.round_id, &who.to_fixed_bytes(), &sha) {
         return Ok(StatusCode::OK);
     }
 

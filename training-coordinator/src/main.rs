@@ -152,7 +152,7 @@ async fn run(operator_key: Option<zeroize::Zeroizing<String>>) -> anyhow::Result
         ))
         .map_err(|e| anyhow::anyhow!("CITRATE_COORDINATOR_FL_DELTA_KEY_FILE: {e}"))?;
         let store = citrate_training_coordinator::fl_upload::DeltaStore::new(&dir, max, key)?;
-        spawn_retention_sweep(coord.clone(), store.clone())?;
+        spawn_retention_sweep(store.clone())?;
         tracing::info!(%dir, max_bytes = max, "federated LoRA delta uploads enabled (sealed at rest)");
         app = app.merge(citrate_training_coordinator::fl_upload::fl_router(
             coord, store,
@@ -174,7 +174,6 @@ async fn run(operator_key: Option<zeroize::Zeroizing<String>>) -> anyhow::Result
 /// from the operator's round file when one is configured; a delta of a round it does not list
 /// goes 30 days after it was stored.
 fn spawn_retention_sweep(
-    coord: Arc<Coordinator>,
     store: citrate_training_coordinator::fl_upload::DeltaStore,
 ) -> anyhow::Result<()> {
     use citrate_training_coordinator::fl_catalog;
@@ -192,22 +191,10 @@ fn spawn_retention_sweep(
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             tick.tick().await;
-            let held: Vec<([u8; 32], [u8; 32])> = coord
-                .snapshot()
-                .jobs
-                .values()
-                .filter_map(|j| j.result.as_deref())
-                .filter_map(|r| {
-                    serde_json::from_str::<citrate_training_worker::fl::round::LoraDeltaResult>(r)
-                        .ok()
-                })
-                .map(|r| (r.round_id, r.delta_sha256))
-                .collect();
             let st = store.clone();
             let closes = closes.clone();
             let gone = tokio::task::spawn_blocking(move || {
                 st.sweep(
-                    &held,
                     |r| closes.get(r).copied(),
                     citrate_training_coordinator::delta_vault::now_secs(),
                 )

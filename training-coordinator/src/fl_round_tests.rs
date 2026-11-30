@@ -352,7 +352,7 @@ fn forged_tampered_and_foreign_contributions_are_excluded_with_reasons() {
             w.state.jobs[&ids[2]].result.as_deref().expect("result"),
         )
         .expect("parse");
-        let p = w.deltas.path_of(&r.delta_sha256);
+        let p = w.deltas.path_of(&r.round_id, &r.worker, &r.delta_sha256);
         let mut bytes = std::fs::read(&p).expect("read");
         let last = bytes.len() - 1;
         bytes[last] ^= 1;

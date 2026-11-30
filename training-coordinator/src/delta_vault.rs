@@ -3,8 +3,9 @@
 //!
 //! Every delta is stored as one CPS-1 value (citrate-pqc `sym`, profile P-SYM: a per-value
 //! HKDF-SHA-256 key from a fresh salt under one 32-byte store key, AES-256-GCM) at
-//! `<dir>/<sha256 hex>.fld.cps1`. The AAD binds the round id, the member's worker address and the
-//! object id (the artifact's sha256), so a sealed file opens only as the delta it was stored as.
+//! `<dir>/<round hex>-<worker hex>-<sha256 hex>.fld.cps1`. The AAD binds the same round id,
+//! member worker address and object id (the artifact's sha256), so a sealed file opens only as
+//! the delta it was stored as, and one member's upload never stands in for another's.
 //! No plaintext delta is written to disk: the upload is held in memory, checked, sealed, then
 //! written (0600, atomic rename).
 //!
@@ -13,8 +14,9 @@
 //! environment, argv or a log.
 //!
 //! Retention: [`DeltaStore::sweep`] deletes a delta [`RETENTION_SECS`] after its round's
-//! `closesAt`. A delta whose round the coordinator no longer lists, or that no job names, goes
-//! [`RETENTION_SECS`] after it was stored (an upload is always before its round's close).
+//! `closesAt`. A delta whose round the coordinator no longer lists goes [`RETENTION_SECS`] after
+//! it was stored (an upload is always before its round's close). Sealing temp files a crash left
+//! behind (sealed bytes only) are removed after an hour.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -103,13 +105,18 @@ impl DeltaStore {
         &self.dir
     }
 
-    /// `<dir>/<sha256 hex>.fld.cps1`.
-    pub fn path_of(&self, sha: &B32) -> PathBuf {
-        self.dir.join(format!("{}.{SEALED_EXT}", hex::encode(sha)))
+    /// `<dir>/<round hex>-<worker hex>-<sha256 hex>.fld.cps1`.
+    pub fn path_of(&self, round: &B32, worker: &Addr, sha: &B32) -> PathBuf {
+        self.dir.join(format!(
+            "{}-{}-{}.{SEALED_EXT}",
+            hex::encode(round),
+            hex::encode(worker),
+            hex::encode(sha)
+        ))
     }
 
-    pub fn contains(&self, sha: &B32) -> bool {
-        self.path_of(sha).is_file()
+    pub fn contains(&self, round: &B32, worker: &Addr, sha: &B32) -> bool {
+        self.path_of(round, worker, sha).is_file()
     }
 
     /// Seal `bytes` (which must hash to `sha`) for `round` and `worker` and store it atomically,
@@ -139,7 +146,7 @@ impl DeltaStore {
             let mut f = o.open(&tmp)?;
             f.write_all(&sealed)?;
             f.sync_all()?;
-            std::fs::rename(&tmp, self.path_of(sha))?;
+            std::fs::rename(&tmp, self.path_of(round, worker, sha))?;
             if let Ok(d) = std::fs::File::open(&self.dir) {
                 let _ = d.sync_all();
             }
@@ -154,7 +161,7 @@ impl DeltaStore {
     /// Open the delta stored as `sha` for `round` and `worker`. Any other round, worker, object,
     /// key or a changed byte fails; the opened bytes must hash to `sha`.
     pub fn get(&self, round: &B32, worker: &Addr, sha: &B32) -> Result<Zeroizing<Vec<u8>>, String> {
-        let p = self.path_of(sha);
+        let p = self.path_of(round, worker, sha);
         let sealed = std::fs::read(&p).map_err(|e| {
             format!(
                 "sealed delta {} unavailable: {}",
@@ -174,45 +181,39 @@ impl DeltaStore {
         Ok(pt)
     }
 
-    /// Delete every sealed delta past retention at `now`. `held` names the (round, sha) of each
-    /// delta a job's result names; `closes_at` gives a listed round's close time. Returns the
-    /// deleted addresses.
-    pub fn sweep(
-        &self,
-        held: &[(B32, B32)],
-        closes_at: impl Fn(&B32) -> Option<u64>,
-        now: u64,
-    ) -> Vec<B32> {
+    /// Delete every sealed delta past retention at `now`: [`RETENTION_SECS`] after its round's
+    /// close (`closes_at`, from the operator's round file), or after it was stored when the round
+    /// is not listed. A file whose store time cannot be read is kept (never deleted on a guess).
+    /// Also removes sealing temp files older than an hour. Returns the deleted deltas' sha256.
+    pub fn sweep(&self, closes_at: impl Fn(&B32) -> Option<u64>, now: u64) -> Vec<B32> {
         let mut gone = Vec::new();
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return gone;
         };
         for e in rd.flatten() {
-            let name = e.file_name();
-            let Some(stem) = name
-                .to_str()
-                .and_then(|n| n.strip_suffix(&format!(".{SEALED_EXT}")))
-            else {
-                continue;
-            };
-            let Some(sha) = hex::decode(stem)
-                .ok()
-                .and_then(|b| <B32>::try_from(b.as_slice()).ok())
-            else {
-                continue;
-            };
-            let stored = e
+            let Some(stored) = e
                 .metadata()
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let close = held
-                .iter()
-                .find(|(_, s)| *s == sha)
-                .and_then(|(r, _)| closes_at(r))
-                .unwrap_or(stored);
+            else {
+                continue;
+            };
+            let name = e.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with('.') && name.ends_with(".sealing") {
+                if now >= stored.saturating_add(3600) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+                continue;
+            }
+            let Some((round, sha)) = parse_name(name) else {
+                continue;
+            };
+            let close = closes_at(&round).unwrap_or(stored);
             if now >= close.saturating_add(RETENTION_SECS) && std::fs::remove_file(e.path()).is_ok()
             {
                 gone.push(sha);
@@ -221,6 +222,19 @@ impl DeltaStore {
         gone.sort();
         gone
     }
+}
+
+/// `(round, sha)` from `<round hex>-<worker hex>-<sha hex>.fld.cps1`.
+fn parse_name(name: &str) -> Option<(B32, B32)> {
+    let stem = name.strip_suffix(&format!(".{SEALED_EXT}"))?;
+    let mut parts = stem.split('-');
+    let round = <B32>::try_from(hex::decode(parts.next()?).ok()?.as_slice()).ok()?;
+    let _worker = <Addr>::try_from(hex::decode(parts.next()?).ok()?.as_slice()).ok()?;
+    let sha = <B32>::try_from(hex::decode(parts.next()?).ok()?.as_slice()).ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((round, sha))
 }
 
 #[cfg(test)]
