@@ -266,3 +266,42 @@ L8-WP25's named test) is a follow-up PR. It will run this list plus the signatur
 | Destroy the droplet | nothing of the key is on its disk; the token file goes with it |
 
 The existing `citrate-alf-gateway` coordinator is not touched by any step above.
+
+## 7. Reroll day: the first round's start (owner, 2026-11-30)
+
+The first `fl.citrate.ai` round starts on the new chain after the 0.6.0 release on the TOK1B
+genesis. Until then the coordinator unit stays **disabled** on r1007 and no interim round runs.
+
+**Before reroll day, on r1007:** nothing is sent from the FRL commit key. Its nonce stays 0, so no
+transaction signed for r1007 can be replayed onto the new genesis if the chain id stays 40204.
+
+Run in this order. Each step names who does it; nothing starts on a guess.
+
+1. **The ledger address (TOK1B, crosswalk X12).** Read the new chain's FederatedRoundLedger address
+   from the new deployment book and `eth_getCode` it on the new RPC. Also read the chain id. If
+   either the address or the chain id changes, the cluster id changes too (`clusterIdOf` hashes
+   both), so nothing from the r1007 rehearsal is reused except the salt and the rules.
+2. **Core's pin (L8 with L0).** `src-tauri/addresses/<chain id>.json` and the network profile name
+   the new FRL; the profile's `flCoordinator` stays `https://fl.citrate.ai` with operator
+   `0xd76A68A7d491FdE6404B5F2CE596382f146b398c` (the catalogue key, still unfunded).
+3. **Gas for the FRL commit key (L8).** New-chain testnet gas only, to
+   `0x87837B667118432D88d7cc646e44fE15B2B890F6`, from the new chain's faucet. If that needs an
+   owner-held key, L8 gives the owner the exact one-line transfer and waits. Never fund `0xd76A...`.
+4. **Dry run (L8).** `frl-send.py ... register --salt-label citrate-public-round/1 --rules
+   3,4,8,32768,-32768,1,1,3600` without `--send`, with the new `--ledger` and `--chain-id`. It
+   prints the new cluster id. `chunk_dim` is final only after L8-WP19's measurement; a different
+   value means different `--rules`.
+5. **The owner's go (relayed by the lead), then the send (L8).** The same line with `--send`. The
+   tool checks the `ClusterRegistered` id equals the simulated one. Record the tx hash and the
+   cluster id in `PUBLIC_ROUND_1_DRAFT.md`.
+6. **The roster (owner + L8-WP05, private).** The owner's three devices' worker keys, strictly
+   ascending, `min_participants` 3.
+7. **The round files (L8).** `citrate-fl-round config-hash` and `citrate-fl-round jobs` with the new
+   ledger, chain id, cluster id and roster produce `rounds.json` and `jobs.json`; `opensAt` is the
+   start time and `closesAt` is 7 days later. Install them under `/var/lib/citrate-fl-coordinator`.
+   The binary refuses a placeholder.
+8. **The owner's start approval, then the first start (L8).** `systemctl enable --now
+   citrate-fl-coordinator`, then the section 5 health check, the signature check, and a Train
+   together read from one of the three devices.
+
+Payouts, `payoutsOpen` and settlement stay off throughout.
