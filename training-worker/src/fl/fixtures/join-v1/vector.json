@@ -1,0 +1,15 @@
+{
+  "digest": "0xd3952d972164b63c3f2d083c918f976cfcea7658c3bc6cd165d3aa36709e356c",
+  "key_preimage": "citrate-fl-join/1 test vector key",
+  "note": "L8-WP05 join file v1 test vector; the key is keccak256(key_preimage). Test only.",
+  "request": {
+    "chain_id": 40204,
+    "cluster_id": "0x3939393939393939393939393939393939393939393939393939393939393939",
+    "device": "0xd8a433cf176005398a422d4934ee7707dac37bad",
+    "issued_at": 1764460800,
+    "label": "qa-device-1",
+    "ledger": "0x2525252525252525252525252525252525252525",
+    "signature": "0x9e2e7a902f81b8f82bb7ae29e2a1090a39b0ece187943c4b2c7029ab335e58fe7bf82bcc694e4ec6bd6cedd36db4154621d0130f8b2b4698b9006f710cf127c901",
+    "v": 1
+  }
+}
