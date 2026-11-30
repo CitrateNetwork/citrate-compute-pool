@@ -102,3 +102,18 @@ fn errors_never_quote_the_key() {
     let e = wallet_from_bytes(bad.as_bytes()).map(|_| ()).unwrap_err();
     assert!(!e.to_string().contains(&hex[..16]));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_refused_start_closes_the_key_descriptor_unread() {
+    use std::os::fd::IntoRawFd;
+    let n = pipe_with(test_key_hex().as_bytes()).into_raw_fd();
+    // SAFETY: fcntl(F_GETFD) only queries the descriptor table.
+    assert_ne!(unsafe { libc::fcntl(n, libc::F_GETFD) }, -1);
+    discard_fd(&n.to_string());
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::fcntl(n, libc::F_GETFD) }, -1, "closed");
+    // Numbers that are not ours to close are left alone.
+    discard_fd("2");
+    discard_fd("not a number");
+}

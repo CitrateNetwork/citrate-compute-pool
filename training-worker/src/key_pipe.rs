@@ -124,10 +124,32 @@ pub fn from_env() -> Option<Result<Wallet, HandoffError>> {
         for k in OTHER_KEY_ENV {
             std::env::remove_var(k);
         }
+        // Nor a descriptor with an unread key in it.
+        discard_fd(&value);
         return Some(Err(HandoffError::Ambiguous(others.join(", "))));
     }
     Some(open_fd(&value))
 }
+
+/// Close the descriptor `value` names, if it is one this process has open (3 or more), without
+/// reading it: a refused start never keeps a descriptor with a key in it.
+#[cfg(unix)]
+fn discard_fd(value: &str) {
+    use std::os::fd::FromRawFd;
+    let Ok(n) = parse_fd(value) else {
+        return;
+    };
+    // SAFETY: fcntl(F_GETFD) only queries the descriptor table.
+    if unsafe { libc::fcntl(n, libc::F_GETFD) } == -1 {
+        return;
+    }
+    // SAFETY: the descriptor is open (checked above) and was passed to this process for the key
+    // handoff only; nothing else uses it. Taking it and dropping it closes it.
+    drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(n) });
+}
+
+#[cfg(not(unix))]
+fn discard_fd(_value: &str) {}
 
 #[cfg(unix)]
 fn open_fd(value: &str) -> Result<Wallet, HandoffError> {
