@@ -76,6 +76,11 @@ ethereum-types = "0.14"
 # surfaces roundtrip on the same Web3 SSv3 keystore format
 # (see FIXME at top of wallet.rs — unify post-pilot).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# SEC6-05 (owner PQ rule): every worker and coordinator TLS dial is rustls on aws-lc-rs, TLS 1.3
+# only, hybrid X25519MLKEM768 first (`src/tls.rs`), handed to reqwest as a preconfigured config.
+# Same versions reqwest already resolves (rustls 0.23, webpki-roots 1); aws-lc-rs is in the lock.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+webpki-roots = "1"
 k256 = { version = "0.13", features = ["ecdsa"] }
 rlp = "0.5"
 pbkdf2 = "0.12"
@@ -159,6 +164,9 @@ tokio = { workspace = true, features = ["test-util"] }
 # Stub JSON-RPC server for http_chain_* tests, mirroring the
 # pool-coordinator pattern (axum is dev-only for training-worker).
 axum = "0.7"
+# tests/tls_pq.rs (SEC6-05): a loopback rustls server with a throwaway self-signed certificate.
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rcgen = "0.13"
 
 # The real end-to-end run needs the trainer AND the federated seam, so it is
 # gated: without this, `cargo test --workspace` on a default build tries to
