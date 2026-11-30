@@ -196,6 +196,36 @@ fn a_shared_layer_that_carries_its_own_kv_is_refused() {
 }
 
 #[test]
+fn a_header_whose_derived_dims_overflow_is_refused_not_wrapped() {
+    // Review 2 of #55: head_count is bound by no tensor of its own. With head_count =
+    // head_count_kv = 2^62 and key_length 4, head_count x key_length passes u64; unchecked it
+    // panics in a test build and wraps to 0 in release, so an attn_q of dims [e, 0] would pass.
+    let kv: Vec<(String, Value)> = toy_kv()
+        .into_iter()
+        .map(|(k, v)| match k.as_str() {
+            "gemma4.attention.head_count" | "gemma4.attention.head_count_kv" => (k, Value::U64(1 << 62)),
+            _ => (k, v),
+        })
+        .collect();
+    let g = toy(kv, toy_tensors(None));
+    let r = Gemma4Config::from_gguf(&g).and_then(|c| c.check_layout(&g));
+    let e = r.expect_err("an overflowing derived dim is refused");
+    assert!(e.to_string().contains("overflows"), "{e}");
+}
+
+#[test]
+fn a_zero_vocabulary_is_refused() {
+    let mut t = toy_tensors(None);
+    for (name, dims) in t.iter_mut() {
+        if name == "token_embd.weight" || name == "per_layer_token_embd.weight" {
+            dims[1] = 0;
+        }
+    }
+    let e = Gemma4Config::from_gguf(&toy(toy_kv(), t)).expect_err("vocabulary 0");
+    assert!(e.to_string().contains("vocabulary"), "{e}");
+}
+
+#[test]
 fn bad_metadata_is_refused_by_name() {
     for (key, value) in [
         ("general.architecture", Value::Str("llama".into())),
@@ -203,6 +233,12 @@ fn bad_metadata_is_refused_by_name() {
         ("gemma4.attention.head_count_kv", Value::U32(3)),
         ("gemma4.attention.shared_kv_layers", Value::U32(4)),
         ("gemma4.final_logit_softcapping", Value::F32(f32::NAN)),
+        // Review 2 of #55: an F64 is narrowed to f32 before it is checked, so a value past f32's
+        // range (inf) or below its smallest positive (0) is refused, not passed through.
+        ("gemma4.rope.freq_base", Value::F64(1e39)),
+        ("gemma4.attention.layer_norm_rms_epsilon", Value::F64(1e-50)),
+        // RoPE rotates pairs: an odd head size is refused.
+        ("gemma4.attention.key_length", Value::U32(5)),
         (
             "gemma4.attention.sliding_window_pattern",
             Value::Array(7, vec![Value::Bool(true)]),
