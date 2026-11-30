@@ -252,8 +252,10 @@ jq -e '[.rounds[] | .terms] | all(. == null)' /tmp/rounds.json                 #
 **Signature check:** run the shared golden-vector verifier the same way core does, against the
 operator address above. Core refuses any list whose `sig` does not recover to that address, so
 Train together showing "the coordinator's list is not signed by Citrate's key for this network"
-is the same check failing in the app. The scripted check (`scripts/fl/check-default-coordinator.sh`,
-L8-WP25's named test) is a follow-up PR. It will run this list plus the signature recovery.
+is the same check failing in the app. The scripted check is `scripts/fl/check-default-coordinator.sh` (L8-WP25's
+named test): https only, a shadow status that two reads agree on, catalogue v 1 for the chain,
+the operator signature recovered, and no terms in stage 1. Run it with a Python that has
+`deploy/coordinator/frl-send.requirements.txt` (`PYTHON=/opt/frl-send/bin/python` on the droplet).
 
 ## 6. Rollback
 
