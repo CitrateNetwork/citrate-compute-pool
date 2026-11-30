@@ -12,9 +12,23 @@ coordinator.citrate.ai {
 	# `trusted_proxies`, ignores any inbound value. The coordinator relies on that
 	# for its per-source identity cap (PBA-L3b-001): keep it that way.
 	# SEC6-13: behind Cloudflare that client is a Cloudflare edge, so the coordinator
-	# reads the member's address from CF-Connecting-IP (passed through unchanged) only
-	# when the X-Forwarded-For client is in Cloudflare's published ranges.
-	reverse_proxy 127.0.0.1:8088
+	# reads the member's address from CF-Connecting-IP only when the hop is verified as
+	# this zone's proxy AND the X-Forwarded-For client is in Cloudflare's published
+	# ranges. Verified means Authenticated Origin Pulls (option (a) of the review on
+	# compute-pool #65): with AOP on for the zone, uncomment the tls block so only
+	# Cloudflare's origin-pull certificate can connect, and the header_up line, which
+	# REPLACES any inbound x-citrate-verified-proxy. Until both are on, the marker is
+	# absent and the coordinator counts the edge address (stricter, never looser).
+	# tls {
+	# 	client_auth {
+	# 		mode require_and_verify
+	# 		trusted_ca_cert_file /etc/caddy/cloudflare-origin-pull-ca.pem
+	# 	}
+	# }
+	reverse_proxy 127.0.0.1:8088 {
+		# header_up X-Citrate-Verified-Proxy cloudflare-aop
+		header_up -X-Citrate-Verified-Proxy
+	}
 
 	# A worker polls on a long cadence and a job can take hours, but no single
 	# HTTP call should. Generous enough for a 200 MB-era client, short enough

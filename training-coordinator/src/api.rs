@@ -235,6 +235,13 @@ const CLOUDFLARE_V6: [([u16; 2], u8); 7] = [
     ([0x2c0f, 0xf248], 32),
 ];
 
+/// The header Caddy sets (replacing any inbound copy) on the coordinator's site only after the
+/// TLS client presented Cloudflare's Authenticated Origin Pulls certificate. Its presence proves
+/// the hop is this zone's Cloudflare proxy; the range check alone does not (R4 on #65).
+pub const VERIFIED_PROXY_HEADER: &str = "x-citrate-verified-proxy";
+/// The value Caddy sets in [`VERIFIED_PROXY_HEADER`].
+pub const VERIFIED_PROXY_VALUE: &str = "cloudflare-aop";
+
 /// Whether `ip` is inside one of Cloudflare's published proxy ranges.
 pub fn in_cloudflare_ranges(ip: IpAddr) -> bool {
     match ip {
@@ -266,10 +273,12 @@ pub fn in_cloudflare_ranges(ip: IpAddr) -> bool {
 /// local proxy wrote. A request with no peer information at all is `unknown`,
 /// never header-derived. IPv6 is folded to its /64, the unit one host controls.
 ///
-/// SEC6-13: behind Cloudflare's proxy that client is a Cloudflare edge for every member, so
-/// when it is inside Cloudflare's published ranges ([`in_cloudflare_ranges`]) the member's
-/// address is read from `CF-Connecting-IP`, which Cloudflare sets. A client outside those
-/// ranges reached the origin directly, and its `CF-Connecting-IP` is ignored.
+/// SEC6-13: behind Cloudflare's proxy that client is a Cloudflare edge for every member, so the
+/// member's address is read from `CF-Connecting-IP`, which Cloudflare sets, only when BOTH hold:
+/// Caddy marked the hop as verified ([`VERIFIED_PROXY_HEADER`], set after Cloudflare's
+/// origin-pull client certificate verified), and the client is inside Cloudflare's published
+/// ranges ([`in_cloudflare_ranges`]). Otherwise the client is the source and an inbound
+/// `CF-Connecting-IP` is ignored.
 pub fn source_of(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
     let header_ip = |name: &str, last: bool| {
         headers
@@ -282,7 +291,11 @@ pub fn source_of(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
         Some(p) if !p.ip().is_loopback() => Some(p.ip()),
         Some(_) => {
             let client = header_ip("x-forwarded-for", true).unwrap_or(IpAddr::from([127, 0, 0, 1]));
-            if in_cloudflare_ranges(client) {
+            let verified = headers
+                .get(VERIFIED_PROXY_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v == VERIFIED_PROXY_VALUE);
+            if verified && in_cloudflare_ranges(client) {
                 Some(header_ip("cf-connecting-ip", false).unwrap_or(client))
             } else {
                 Some(client)
