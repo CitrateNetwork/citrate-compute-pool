@@ -66,6 +66,7 @@ coordinator on another droplet.
 - Nothing else. Port 80 is closed: Cloudflare connects on 443 in Full (strict).
 
 **Outbound:** all. `op` reaches 1Password, and the host fetches package updates.
+ICMP outbound is allowed too (path MTU discovery and ping from the host; lead decision 2026-11-30).
 
 ```sh
 CF=$( (curl -fsS https://www.cloudflare.com/ips-v4; curl -fsS https://www.cloudflare.com/ips-v6) \
@@ -73,7 +74,7 @@ CF=$( (curl -fsS https://www.cloudflare.com/ips-v4; curl -fsS https://www.cloudf
 doctl compute firewall create --name fl-coordinator \
   --droplet-ids <droplet id> \
   --inbound-rules "protocol:tcp,ports:443,${CF} protocol:tcp,ports:22,address:<ops allowlist>" \
-  --outbound-rules "protocol:tcp,ports:all,address:0.0.0.0/0,address:::/0 protocol:udp,ports:all,address:0.0.0.0/0,address:::/0"
+  --outbound-rules "protocol:tcp,ports:all,address:0.0.0.0/0,address:::/0 protocol:udp,ports:all,address:0.0.0.0/0,address:::/0 protocol:icmp,address:0.0.0.0/0,address:::/0"
 ```
 
 Cloudflare's ranges change rarely. Re-run this when they do.
@@ -88,7 +89,9 @@ Cloudflare's ranges change rarely. Re-run this when they do.
   not change the zone-wide mode. The other Citrate records are DNS only.
 - **Origin certificate:** a Cloudflare Origin CA certificate for `fl.citrate.ai`, placed on the
   droplet as `/etc/caddy/origin/fl.citrate.ai.pem` and `/etc/caddy/origin/fl.citrate.ai.key`
-  (`root:caddy`, `0640`).
+  (`root:caddy`, `0640`). The key is `0640`, not `0600`: Caddy runs as the unprivileged `caddy`
+  user and must read it (lead decision 2026-11-30). Generate the key on the droplet and send only the
+  CSR to Cloudflare, so the key never leaves the host.
 
 Caddy site block (`/etc/caddy/Caddyfile`):
 
