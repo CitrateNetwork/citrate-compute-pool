@@ -215,6 +215,7 @@ fn setup(tag: &str, key_n: u64, trainer_body: &str) -> Setup {
         confidence: ConfidenceRule::Nonzero,
         weight: WeightRule::Uniform,
         max_values: 1 << 20,
+        clip_l2: 1 << 40,
     };
     let store = dir.join("store");
     std::fs::create_dir_all(store.join("models")).expect("models");

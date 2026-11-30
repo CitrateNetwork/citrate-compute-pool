@@ -179,6 +179,10 @@ struct World {
     wallets: Vec<Wallet>,
 }
 
+/// The worlds' clip bound: every honest step below 2.0 is inside it (6 lora_b values moved by
+/// `step * 2^24`, norm `step * 2^24 * sqrt 6`).
+const WORLD_CLIP_L2: u64 = 1 << 26;
+
 const A0: [f32; 10] = [0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4, 0.5, -0.5];
 
 /// Four roster devices; `steps[i]` is how far device i moved every lora_b
@@ -208,6 +212,7 @@ fn world(tag: &str, steps: &[Option<f32>]) -> World {
         confidence: ConfidenceRule::Nonzero,
         weight: WeightRule::Uniform,
         max_values: 1 << 16,
+        clip_l2: WORLD_CLIP_L2,
     };
     let mut state = State::default();
     for (i, (w, step)) in wallets.iter().zip(steps).enumerate() {
@@ -558,4 +563,17 @@ fn only_the_limit_exceeded_code_counts_as_rate_limiting() {
     assert!(!is_rate_limited(&serde_json::json!({"code": -32000, "message": "execution reverted"})));
     assert!(!is_rate_limited(&serde_json::json!({"message": "no code"})));
     assert_eq!(RateLimitRetry::default().attempts, 10);
+}
+
+/// FL_ROUND_V2 (SEC6-01): a delta above the round's L2 bound is excluded at collection, so it
+/// never reaches the precompile, and the bundle names why.
+#[tokio::test]
+async fn a_delta_above_the_clip_bound_is_excluded() {
+    let w = world("clip", &[Some(0.25), Some(0.5), Some(0.75), Some(2.0)]);
+    let (contribs, excluded) = collect(&w.state, &w.cfg, 0, &w.deltas, &w.start);
+    assert_eq!(contribs.len(), 3);
+    assert_eq!(excluded.len(), 1, "{excluded:?}");
+    assert_eq!(excluded[0].job, "fl-3");
+    assert!(excluded[0].reason.contains("clip bound"), "{}", excluded[0].reason);
+    let _ = std::fs::remove_dir_all(&w.dir);
 }

@@ -54,6 +54,10 @@ pub struct RoundConfig {
     pub weight: WeightRule,
     /// Largest delta (in values) a participant may submit.
     pub max_values: u64,
+    /// FL_ROUND_V2 (SEC6-01): the largest L2 norm of a participant's delta on the Q16 grid
+    /// (after the `2^value_scale_log2` scaling). The worker clips to it before committing; the
+    /// coordinator and a replay exclude any delta above it.
+    pub clip_l2: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
