@@ -32,6 +32,9 @@
 //!   does not exist.
 //! - `CITRATE_COORDINATOR_FL_MAX_DELTA_BYTES` — operator cap per artifact
 //!   (default 256 MiB; the round's own `max_values` bound applies too).
+//! - `CITRATE_COORDINATOR_FL_DELTA_KEY_FILE` — required with the delta dir: a
+//!   32-byte owner-only key file. Deltas are sealed at rest under it (CPS-1) and
+//!   deleted 30 days after their round closes, by an hourly sweep (SEC6-05).
 //!
 //! Round catalogue (L8-WP20), off unless `CITRATE_COORDINATOR_FL_ROUNDS` is set:
 //!
@@ -138,8 +141,19 @@ async fn run(operator_key: Option<zeroize::Zeroizing<String>>) -> anyhow::Result
             })?,
             Err(_) => citrate_training_coordinator::fl_upload::DEFAULT_MAX_DELTA_BYTES,
         };
-        let store = citrate_training_coordinator::fl_upload::DeltaStore::new(&dir, max)?;
-        tracing::info!(%dir, max_bytes = max, "federated LoRA delta uploads enabled");
+        // Fail closed: no delta is ever stored in the clear (SEC6-05).
+        let key_file = std::env::var("CITRATE_COORDINATOR_FL_DELTA_KEY_FILE").map_err(|_| {
+            anyhow::anyhow!(
+                "CITRATE_COORDINATOR_FL_DELTA_DIR is set, so CITRATE_COORDINATOR_FL_DELTA_KEY_FILE is required"
+            )
+        })?;
+        let key = citrate_training_coordinator::delta_vault::DeltaKey::load(std::path::Path::new(
+            &key_file,
+        ))
+        .map_err(|e| anyhow::anyhow!("CITRATE_COORDINATOR_FL_DELTA_KEY_FILE: {e}"))?;
+        let store = citrate_training_coordinator::fl_upload::DeltaStore::new(&dir, max, key)?;
+        spawn_retention_sweep(coord.clone(), store.clone())?;
+        tracing::info!(%dir, max_bytes = max, "federated LoRA delta uploads enabled (sealed at rest)");
         app = app.merge(citrate_training_coordinator::fl_upload::fl_router(
             coord, store,
         ));
@@ -153,6 +167,58 @@ async fn run(operator_key: Option<zeroize::Zeroizing<String>>) -> anyhow::Result
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
+    Ok(())
+}
+
+/// Every hour, delete sealed deltas 30 days after their round closes (SEC6-05). Close times come
+/// from the operator's round file when one is configured; a delta of a round it does not list
+/// goes 30 days after it was stored.
+fn spawn_retention_sweep(
+    coord: Arc<Coordinator>,
+    store: citrate_training_coordinator::fl_upload::DeltaStore,
+) -> anyhow::Result<()> {
+    use citrate_training_coordinator::fl_catalog;
+    let mut closes: std::collections::BTreeMap<[u8; 32], u64> = Default::default();
+    if let Ok(rounds_file) = std::env::var("CITRATE_COORDINATOR_FL_ROUNDS") {
+        let metas = fl_catalog::load_round_file(std::path::Path::new(&rounds_file))
+            .map_err(|e| anyhow::anyhow!("{rounds_file}: {e}"))?;
+        for m in metas {
+            if let Some(id) = fl_catalog::parse_b32(&m.round_id) {
+                closes.insert(id, m.closes_at);
+            }
+        }
+    }
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let held: Vec<([u8; 32], [u8; 32])> = coord
+                .snapshot()
+                .jobs
+                .values()
+                .filter_map(|j| j.result.as_deref())
+                .filter_map(|r| {
+                    serde_json::from_str::<citrate_training_worker::fl::round::LoraDeltaResult>(r)
+                        .ok()
+                })
+                .map(|r| (r.round_id, r.delta_sha256))
+                .collect();
+            let st = store.clone();
+            let closes = closes.clone();
+            let gone = tokio::task::spawn_blocking(move || {
+                st.sweep(
+                    &held,
+                    |r| closes.get(r).copied(),
+                    citrate_training_coordinator::delta_vault::now_secs(),
+                )
+            })
+            .await
+            .unwrap_or_default();
+            if !gone.is_empty() {
+                tracing::info!(deleted = gone.len(), "fl deltas past retention deleted");
+            }
+        }
+    });
     Ok(())
 }
 

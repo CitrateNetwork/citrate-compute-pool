@@ -49,6 +49,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # L8-WP20: the catalogue operator's keystore passphrase is wiped on drop. Already
 # in the lock through the worker crate, so no new package.
 zeroize = "1.8"
+# SEC6-05: deltas sealed at rest as CPS-1 values (`sym` only; default features off: no hazmat,
+# no signing). Same rev as the federation manifest pin and citrate-core ([[drift]] row:
+# citrate-federation, consumer citrate-compute-pool).
+citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "2091bc9a2043cb6ac51d7e7778c80ccb221105b4", default-features = false }
 # L8-WP20b: the terms link is checked with the same URL parser a browser uses, so the signed
 # host is the host a reader opens. Already in the lock (through reqwest), so no new package.
 url = "2"

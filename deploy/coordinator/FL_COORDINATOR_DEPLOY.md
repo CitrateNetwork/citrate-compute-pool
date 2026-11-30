@@ -122,6 +122,13 @@ CITRATE_COORDINATOR_OPERATOR_KEY=op://citrate-fl-coordinator/fl-coordinator.work
 ```
 
 ```ini
+# Once, before the first start (SEC6-05): the delta store key, owner-only, made on the host.
+#   install -o citrate-fl -g citrate-fl -m 0400 /dev/null /etc/citrate-fl-coordinator/delta.key
+#   head -c 32 /dev/urandom > /etc/citrate-fl-coordinator/delta.key
+# Losing it makes the stored deltas unreadable (they are deleted after 30 days anyway); back it
+# up to 1Password as a file attachment only if the owner wants challenge proofs to survive a
+# rebuilt host.
+
 # /etc/systemd/system/citrate-fl-coordinator.service
 [Unit]
 Description=Citrate FL round coordinator (fl.citrate.ai)
@@ -138,6 +145,9 @@ Environment=CITRATE_COORDINATOR_STATE=/var/lib/citrate-fl-coordinator/state.json
 Environment=CITRATE_COORDINATOR_JOBS=/var/lib/citrate-fl-coordinator/jobs.json
 Environment=CITRATE_COORDINATOR_FL_ROUNDS=/var/lib/citrate-fl-coordinator/rounds.json
 Environment=CITRATE_COORDINATOR_FL_DELTA_DIR=/var/lib/citrate-fl-coordinator/deltas
+# SEC6-05: deltas are sealed at rest (CPS-1) under this 32-byte key and deleted 30 days after
+# their round closes. Created once on the droplet (below); the key never leaves the host.
+Environment=CITRATE_COORDINATOR_FL_DELTA_KEY_FILE=/etc/citrate-fl-coordinator/delta.key
 Environment=CITRATE_COORDINATOR_OPERATOR_ADDRESS=0xd76A68A7d491FdE6404B5F2CE596382f146b398c
 Environment=CITRATE_COORDINATOR_CHAIN_ID=40204
 # op run resolves the reference into CITRATE_COORDINATOR_OPERATOR_KEY, and `env -u` keeps the

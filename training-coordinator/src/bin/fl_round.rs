@@ -11,8 +11,9 @@
 //! citrate-fl-round init-adapter --base base.gguf --rank R --alpha A
 //!                               --targets attn_q,attn_v --seed S --out start.gguf
 //! citrate-fl-round aggregate    --config round.json --ordinal N --state state.json
-//!                               --deltas DIR --start start.gguf --rpc URL --out DIR
-//! citrate-fl-round proof        --bundle bundle.json --deltas DIR --chunk C
+//!                               --deltas DIR --delta-key KEY --start start.gguf --rpc URL
+//!                               --out DIR
+//! citrate-fl-round proof        --bundle bundle.json --deltas DIR --delta-key KEY --chunk C
 //! citrate-fl-round check-bundle --bundle bundle.json
 //! citrate-fl-round roots        --bundle bundle.json
 //! citrate-fl-round intent       --bundle bundle.json
@@ -32,6 +33,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context};
+use citrate_training_coordinator::delta_vault::{DeltaKey, DeltaStore};
 use citrate_training_coordinator::fl_round::{
     aggregate, check_bundle_roots, chunk_proof, collect, commit_intent, recompute_roots, Bundle,
     RpcBelnap,
@@ -43,6 +45,14 @@ use citrate_training_worker::fl::join::{build_roster, JoinRequest, MAX_JOIN_FILE
 use citrate_training_worker::fl::manifest_v1::valid_data_class;
 use citrate_training_worker::fl::round::{LoraDeltaPayload, RoundConfig};
 use citrate_training_worker::fl::{hex0x, sha256};
+
+/// The coordinator's sealed delta store (`--deltas DIR`, `--delta-key FILE`: the same 32-byte,
+/// owner-only key file the coordinator unit names in `CITRATE_COORDINATOR_FL_DELTA_KEY_FILE`).
+fn sealed_deltas(m: &BTreeMap<String, String>) -> anyhow::Result<DeltaStore> {
+    let key = DeltaKey::load(std::path::Path::new(need(m, "delta-key")?))
+        .map_err(|e| anyhow!("--delta-key: {e}"))?;
+    Ok(DeltaStore::new(need(m, "deltas")?, u64::MAX, key)?)
+}
 
 fn args() -> anyhow::Result<(String, BTreeMap<String, String>)> {
     let mut it = std::env::args().skip(1);
@@ -297,7 +307,7 @@ async fn main() -> anyhow::Result<()> {
             let cfg = load_config(need(&m, "config")?)?;
             let ordinal: u64 = num(&m, "ordinal")?;
             let state = Store::new(need(&m, "state")?).load()?;
-            let deltas = PathBuf::from(need(&m, "deltas")?);
+            let deltas = sealed_deltas(&m)?;
             let start_path = PathBuf::from(need(&m, "start")?);
             let got = citrate_training_worker::fl::sha256_file(&start_path)?;
             if got != cfg.start_adapter_sha256 {
@@ -340,7 +350,7 @@ async fn main() -> anyhow::Result<()> {
         "proof" => {
             let b: Bundle = serde_json::from_slice(&std::fs::read(need(&m, "bundle")?)?)?;
             check_bundle_roots(&b)?;
-            let p = chunk_proof(&b, &PathBuf::from(need(&m, "deltas")?), num(&m, "chunk")?)?;
+            let p = chunk_proof(&b, &sealed_deltas(&m)?, num(&m, "chunk")?)?;
             print(&p)
         }
         "check-bundle" => {
