@@ -33,7 +33,11 @@ fn roots(c: &Cert) -> RootCertStore {
 }
 
 /// A server config: aws-lc-rs with `groups` (in order) and `versions`.
-fn server(c: &Cert, groups: &[NamedGroup], versions: &[&'static rustls::SupportedProtocolVersion]) -> ServerConfig {
+fn server(
+    c: &Cert,
+    groups: &[NamedGroup],
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> ServerConfig {
     let mut p = rustls::crypto::aws_lc_rs::default_provider();
     p.kx_groups.retain(|g| groups.contains(&g.name()));
     p.kx_groups
@@ -52,7 +56,9 @@ fn server(c: &Cert, groups: &[NamedGroup], versions: &[&'static rustls::Supporte
 /// Serve one HTTPS request on loopback; report the group the server negotiated (None when the
 /// handshake failed).
 async fn serve_once(cfg: ServerConfig) -> (String, oneshot::Receiver<Option<NamedGroup>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let (tx, rx) = oneshot::channel();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
@@ -63,12 +69,18 @@ async fn serve_once(cfg: ServerConfig) -> (String, oneshot::Receiver<Option<Name
         };
         match acceptor.accept(tcp).await {
             Ok(mut tls) => {
-                let g = tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name());
+                let g = tls
+                    .get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name());
                 let _ = tx.send(g);
                 let mut buf = [0u8; 4096];
                 let _ = tls.read(&mut buf).await;
                 let _ = tls
-                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
                     .await;
                 let _ = tls.shutdown().await;
             }
@@ -80,7 +92,11 @@ async fn serve_once(cfg: ServerConfig) -> (String, oneshot::Receiver<Option<Name
     (format!("https://localhost:{port}/"), rx)
 }
 
-async fn client_group(c: &Cert, policy: KxPolicy, url_port: &str) -> Result<Option<NamedGroup>, String> {
+async fn client_group(
+    c: &Cert,
+    policy: KxPolicy,
+    url_port: &str,
+) -> Result<Option<NamedGroup>, String> {
     // A raw rustls client with the same config, to read the CLIENT side's negotiated group.
     let cfg = client_config_with_roots(policy, roots(c)).map_err(|e| e.to_string())?;
     let port: u16 = url_port.parse().map_err(|_| "port".to_string())?;
@@ -92,17 +108,29 @@ async fn client_group(c: &Cert, policy: KxPolicy, url_port: &str) -> Result<Opti
         .connect(name, tcp)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(tls.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()))
+    Ok(tls
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|g| g.name()))
 }
 
 fn port_of(url: &str) -> String {
-    url.trim_start_matches("https://localhost:").trim_end_matches('/').to_string()
+    url.trim_start_matches("https://localhost:")
+        .trim_end_matches('/')
+        .to_string()
 }
 
 #[tokio::test]
 async fn the_worker_client_negotiates_x25519mlkem768_on_both_sides() {
     let c = cert();
-    let pq_server = || server(&c, &[NamedGroup::X25519MLKEM768, NamedGroup::X25519], &[&rustls::version::TLS13]);
+    let pq_server = || {
+        server(
+            &c,
+            &[NamedGroup::X25519MLKEM768, NamedGroup::X25519],
+            &[&rustls::version::TLS13],
+        )
+    };
     for policy in [KxPolicy::HybridOnly, KxPolicy::PreferHybrid] {
         // Through reqwest, as the worker dials.
         let (url, got) = serve_once(pq_server()).await;
@@ -112,11 +140,21 @@ async fn the_worker_client_negotiates_x25519mlkem768_on_both_sides() {
         );
         let res = http.get(&url).send().await.expect("request");
         assert_eq!(res.status(), 200);
-        assert_eq!(got.await.expect("server"), Some(NamedGroup::X25519MLKEM768), "{policy:?}: server side");
+        assert_eq!(
+            got.await.expect("server"),
+            Some(NamedGroup::X25519MLKEM768),
+            "{policy:?}: server side"
+        );
         // The client side agrees.
         let (url, got) = serve_once(pq_server()).await;
-        let g = client_group(&c, policy, &port_of(&url)).await.expect("handshake");
-        assert_eq!(g, Some(NamedGroup::X25519MLKEM768), "{policy:?}: client side");
+        let g = client_group(&c, policy, &port_of(&url))
+            .await
+            .expect("handshake");
+        assert_eq!(
+            g,
+            Some(NamedGroup::X25519MLKEM768),
+            "{policy:?}: client side"
+        );
         assert_eq!(got.await.expect("server"), Some(NamedGroup::X25519MLKEM768));
     }
 }
@@ -124,20 +162,35 @@ async fn the_worker_client_negotiates_x25519mlkem768_on_both_sides() {
 #[tokio::test]
 async fn a_classical_only_peer_is_refused_on_the_coordinator_path() {
     let c = cert();
-    let (url, got) = serve_once(server(&c, &[NamedGroup::X25519], &[&rustls::version::TLS13])).await;
+    let (url, got) = serve_once(server(
+        &c,
+        &[NamedGroup::X25519],
+        &[&rustls::version::TLS13],
+    ))
+    .await;
     let http = client_with_tls(
         std::time::Duration::from_secs(10),
         client_config_with_roots(KxPolicy::HybridOnly, roots(&c)).expect("client config"),
     );
-    assert!(http.get(&url).send().await.is_err(), "no classical fallback for member data");
+    assert!(
+        http.get(&url).send().await.is_err(),
+        "no classical fallback for member data"
+    );
     assert_eq!(got.await.expect("server"), None);
 }
 
 #[tokio::test]
 async fn public_reads_fall_back_to_x25519_against_a_classical_peer() {
     let c = cert();
-    let (url, got) = serve_once(server(&c, &[NamedGroup::X25519], &[&rustls::version::TLS13])).await;
-    let g = client_group(&c, KxPolicy::PreferHybrid, &port_of(&url)).await.expect("handshake");
+    let (url, got) = serve_once(server(
+        &c,
+        &[NamedGroup::X25519],
+        &[&rustls::version::TLS13],
+    ))
+    .await;
+    let g = client_group(&c, KxPolicy::PreferHybrid, &port_of(&url))
+        .await
+        .expect("handshake");
     assert_eq!(g, Some(NamedGroup::X25519));
     assert_eq!(got.await.expect("server"), Some(NamedGroup::X25519));
 }
@@ -152,7 +205,10 @@ async fn a_tls_1_2_only_peer_is_refused_under_both_policies() {
             &[&rustls::version::TLS12],
         ))
         .await;
-        assert!(client_group(&c, policy, &port_of(&url)).await.is_err(), "{policy:?}");
+        assert!(
+            client_group(&c, policy, &port_of(&url)).await.is_err(),
+            "{policy:?}"
+        );
         assert_eq!(got.await.expect("server"), None);
     }
 }
@@ -160,8 +216,14 @@ async fn a_tls_1_2_only_peer_is_refused_under_both_policies() {
 #[test]
 fn the_provider_puts_the_hybrid_group_first_and_offers_only_tls_1_3_suites() {
     let p = provider(KxPolicy::PreferHybrid);
-    assert_eq!(p.kx_groups.first().map(|g| g.name()), Some(NamedGroup::X25519MLKEM768));
-    assert!(p.cipher_suites.iter().all(|s| s.version() == &rustls::version::TLS13));
+    assert_eq!(
+        p.kx_groups.first().map(|g| g.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    assert!(p
+        .cipher_suites
+        .iter()
+        .all(|s| s.version() == &rustls::version::TLS13));
     let h = provider(KxPolicy::HybridOnly);
     let names: Vec<NamedGroup> = h.kx_groups.iter().map(|g| g.name()).collect();
     assert_eq!(names, vec![NamedGroup::X25519MLKEM768]);

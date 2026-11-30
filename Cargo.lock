@@ -734,8 +734,10 @@ dependencies = [
  "nat-types",
  "parking_lot",
  "pbkdf2",
+ "rcgen",
  "reqwest",
  "rlp",
+ "rustls",
  "safetensors",
  "serde",
  "serde_json",
@@ -744,8 +746,10 @@ dependencies = [
  "subtle",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 
