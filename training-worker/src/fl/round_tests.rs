@@ -16,6 +16,7 @@ pub(crate) fn sample_config() -> RoundConfig {
         confidence: ConfidenceRule::Nonzero,
         weight: WeightRule::Uniform,
         max_values: 1 << 26,
+        clip_l2: 1 << 40,
     }
 }
 
@@ -72,6 +73,10 @@ fn every_rule_is_enforced() {
     assert_eq!(c.validate(), Err(ConfigError::MaxValues));
 
     let mut c = sample_config();
+    c.clip_l2 = 0;
+    assert_eq!(c.validate(), Err(ConfigError::ClipL2));
+
+    let mut c = sample_config();
     c.cluster_id = [0; 32];
     assert_eq!(c.validate(), Err(ConfigError::Zero("cluster_id")));
     let mut c = sample_config();
@@ -96,6 +101,7 @@ fn every_field_moves_the_config_hash() {
         Box::new(|c| c.threshold_pos += 1),
         Box::new(|c| c.threshold_neg -= 1),
         Box::new(|c| c.max_values += 1),
+        Box::new(|c| c.clip_l2 += 1),
     ];
     for (i, e) in edits.iter().enumerate() {
         let mut c = sample_config();
@@ -192,4 +198,41 @@ fn a_payload_without_a_data_class_is_unchanged_on_the_wire() {
     assert_eq!(back.data_class.as_deref(), Some("orchard-notes"));
     assert_eq!(back.config.config_hash(), p.config.config_hash());
     back.validate().expect("still valid");
+}
+
+/// FL_ROUND_V2 (SEC6-01, lead decision 2026-11-30): a v1 config, which has no clip bound, is
+/// refused; nothing on the TOK1B chain runs a v1 round.
+#[test]
+fn a_v1_config_without_a_clip_bound_is_refused() {
+    let mut v = serde_json::to_value(sample_config()).expect("value");
+    v.as_object_mut().expect("object").remove("clip_l2");
+    assert!(serde_json::from_value::<RoundConfig>(v).is_err());
+}
+
+/// The v2 packing, field by field: the v1 packing under the `/2` domain with `be64(clip_l2)`
+/// last. Pinned so the worker, the coordinator and citrate-chain's fl-replay cannot drift.
+#[test]
+fn the_config_hash_is_the_v2_packing() {
+    let c = sample_config();
+    let roster: Vec<u8> = c.roster.iter().flatten().copied().collect();
+    let want = keccak(&[
+        b"citrate-fl-round-config/2",
+        &1337u64.to_be_bytes(),
+        &[0x11; 20],
+        &[0x22; 32],
+        &[0x33; 32],
+        &[0x44; 32],
+        &3u16.to_be_bytes(),
+        &256u32.to_be_bytes(),
+        &[8u8],
+        &32768i64.to_be_bytes(),
+        &(-32768i64).to_be_bytes(),
+        &[1u8, 1u8],
+        &(1u64 << 26).to_be_bytes(),
+        &3u32.to_be_bytes(),
+        &roster,
+        &(1u64 << 40).to_be_bytes(),
+    ]);
+    assert_eq!(CONFIG_DOMAIN, b"citrate-fl-round-config/2");
+    assert_eq!(c.config_hash(), want);
 }
