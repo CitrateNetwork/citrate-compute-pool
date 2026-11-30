@@ -489,12 +489,36 @@ async fn recomputed_roots_match_an_honest_bundle_and_expose_an_edited_one() {
     let _ = std::fs::remove_dir_all(&w.dir);
 }
 
+/// SEC6-01 (lead decision 2026-11-30): members' rows go only to the coordinator's OWN node, the
+/// same 0x0110 precompile a challenge replays, never to an operator-named or third-party RPC.
 #[test]
-fn the_node_url_follows_the_outbound_policy() {
-    assert!(RpcBelnap::new("http://127.0.0.1:8545", [1; 20]).is_ok());
-    assert!(RpcBelnap::new("https://rpc.example", [1; 20]).is_ok());
-    assert!(RpcBelnap::new("http://203.0.113.7:8545", [1; 20]).is_err());
-    assert!(RpcBelnap::new("ftp://x", [1; 20]).is_err());
+fn aggregation_runs_only_on_the_coordinators_own_loopback_node() {
+    for ok in [
+        "http://127.0.0.1:8545",
+        "http://127.0.0.1:8545/",
+        "http://localhost:8545",
+        "http://[::1]:8545",
+        "https://127.0.0.1:8545",
+    ] {
+        assert!(RpcBelnap::new(ok, [1; 20]).is_ok(), "{ok} is the coordinator's own node");
+    }
+    for refused in [
+        "https://rpc.example",
+        "https://rpc.citrate.ai",
+        "http://203.0.113.7:8545",
+        "http://10.0.0.2:8545",
+        "http://localhost.evil.example:8545",
+        "http://127.0.0.1.nip.io:8545",
+        "http://user@203.0.113.7:8545",
+        "ftp://127.0.0.1",
+        "not a url",
+    ] {
+        match RpcBelnap::new(refused, [1; 20]) {
+            Err(RoundError::Node(m)) => assert!(m.contains("own node"), "{refused}: {m}"),
+            Err(e) => panic!("{refused}: wrong error {e}"),
+            Ok(_) => panic!("{refused} must be refused: rows would leave the coordinator"),
+        }
+    }
 }
 
 /// A loopback JSON-RPC node that answers the first `limited` calls with a rate-limit error
@@ -576,4 +600,44 @@ async fn a_delta_above_the_clip_bound_is_excluded() {
     assert_eq!(excluded[0].job, "fl-3");
     assert!(excluded[0].reason.contains("clip bound"), "{}", excluded[0].reason);
     let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// A loopback JSON-RPC node answering `eth_chainId` with `chain` and `eth_getCode` with `code`.
+async fn node_on(chain: &'static str, code: &'static str) -> String {
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| async move {
+            let result = match req["method"].as_str() {
+                Some("eth_chainId") => chain,
+                Some("eth_getCode") => code,
+                _ => "0x",
+            };
+            axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}/")
+}
+
+#[tokio::test]
+async fn the_own_node_must_be_on_the_rounds_chain_with_its_ledger() {
+    // 40204 = 0x9d0c.
+    let good = RpcBelnap::new(node_on("0x9d0c", "0x6080").await, [0x11; 20]).expect("rpc");
+    good.check_node(40204).await.expect("same chain, ledger deployed");
+
+    let other = RpcBelnap::new(node_on("0x1", "0x6080").await, [0x11; 20]).expect("rpc");
+    match other.check_node(40204).await {
+        Err(RoundError::Node(m)) => assert!(m.contains("chain 1"), "{m}"),
+        r => panic!("a node on another chain must be refused: {r:?}"),
+    }
+
+    let empty = RpcBelnap::new(node_on("0x9d0c", "0x").await, [0x11; 20]).expect("rpc");
+    match empty.check_node(40204).await {
+        Err(RoundError::Node(m)) => assert!(m.contains("no code"), "{m}"),
+        r => panic!("a node without the round's ledger must be refused: {r:?}"),
+    }
 }

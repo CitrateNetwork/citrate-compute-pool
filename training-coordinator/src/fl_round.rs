@@ -8,9 +8,12 @@
 //! refuses the round outright when fewer than the minimum remain.
 //!
 //! It then builds each chunk's `0x0110` input from the participants' rows in
-//! canonical order (ascending worker address) and has a **Citrate node** run
-//! the precompile, by `eth_call` to `FederatedRoundLedger.belnapAggregate`. No
-//! aggregate is computed in this crate. The outputs are folded into the merged
+//! canonical order (ascending worker address) and has the **coordinator's own
+//! Citrate node** run the precompile, by `eth_call` to
+//! `FederatedRoundLedger.belnapAggregate`. No aggregate is computed in this
+//! crate, so a challenge replays the same precompile byte for byte. The node
+//! must be on loopback and on the round's chain: members' rows never go to an
+//! operator-named or third-party RPC (SEC6-01, lead decision 2026-11-30). The outputs are folded into the merged
 //! adapter (start + aggregate), and the round is summarised as a bundle plus an
 //! **unsigned** `commitRound` intent: signing and sending it is the
 //! coordinator operator's ceremony, never this tool's (Rule 3).
@@ -97,13 +100,35 @@ pub fn is_rate_limited(error: &serde_json::Value) -> bool {
     error.get("code").and_then(serde_json::Value::as_i64) == Some(RPC_LIMIT_EXCEEDED)
 }
 
+/// Is `rpc` the coordinator's own node: http(s) to a loopback IP or `localhost`, with no
+/// userinfo? Hostnames that merely start with a loopback name are not loopback.
+pub fn is_own_node_url(rpc: &str) -> bool {
+    let Ok(u) = url::Url::parse(rpc) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
+    {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Ipv4(a)) => a.is_loopback(),
+        Some(url::Host::Ipv6(a)) => a.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 impl RpcBelnap {
-    /// The RPC URL must be https, or http on loopback (CP-B-006 outbound
-    /// policy, shared with the worker).
+    /// The RPC URL must be the coordinator's own node on loopback ([`is_own_node_url`]); every
+    /// other URL is refused, whatever the outbound escape hatch says, because the request
+    /// carries every member's rows (SEC6-01).
     pub fn new(rpc: impl Into<String>, ledger: Addr) -> Result<Self, RoundError> {
         let rpc = rpc.into();
-        citrate_training_worker::outbound::validate_outbound_url(&rpc)
-            .map_err(|e| RoundError::Node(e.to_string()))?;
+        if !is_own_node_url(&rpc) {
+            return Err(RoundError::Node(format!(
+                "{rpc:?} is not the coordinator's own node: aggregation sends every member's rows, so it runs only on a Citrate node on this machine (http://127.0.0.1, http://[::1] or http://localhost)"
+            )));
+        }
         Ok(Self {
             rpc,
             ledger,
@@ -118,6 +143,54 @@ impl RpcBelnap {
     pub fn with_retry(mut self, retry: RateLimitRetry) -> Self {
         self.retry = retry;
         self
+    }
+
+    async fn call(&self, method: &str, params: serde_json::Value) -> Result<String, RoundError> {
+        let body =
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let res: serde_json::Value = self
+            .http
+            .post(&self.rpc)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| RoundError::Node(e.to_string()))?
+            .json()
+            .await
+            .map_err(|e| RoundError::Node(e.to_string()))?;
+        if let Some(e) = res.get("error") {
+            return Err(RoundError::Node(format!("{method} failed: {e}")));
+        }
+        res.get("result")
+            .and_then(|r| r.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| RoundError::Node(format!("{method} returned no result")))
+    }
+
+    /// Before any row is sent: the node is on the round's chain and has the round's ledger
+    /// deployed, so the precompile it runs is the one a challenge on that chain replays.
+    pub async fn check_node(&self, chain_id: u64) -> Result<(), RoundError> {
+        let got = self.call("eth_chainId", serde_json::json!([])).await?;
+        let got = u64::from_str_radix(got.trim_start_matches("0x"), 16)
+            .map_err(|_| RoundError::Node(format!("eth_chainId returned {got:?}")))?;
+        if got != chain_id {
+            return Err(RoundError::Node(format!(
+                "the node is on chain {got}, the round is on chain {chain_id}"
+            )));
+        }
+        let code = self
+            .call(
+                "eth_getCode",
+                serde_json::json!([hex0x(&self.ledger), "latest"]),
+            )
+            .await?;
+        if code.trim_start_matches("0x").is_empty() {
+            return Err(RoundError::Node(format!(
+                "the round's ledger {} has no code on the node",
+                hex0x(&self.ledger)
+            )));
+        }
+        Ok(())
     }
 }
 
