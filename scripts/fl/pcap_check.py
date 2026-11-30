@@ -12,7 +12,11 @@ For each worker's capture (planset v060 L8-WP19, gates gfl-data / gfl-group):
                                    operator at run time; add the resolver if DNS is captured).
 
 TLS ciphertext never matches a shingle, so a pass means "only encrypted bytes to the allowed
-hosts", which is what the gate claims; it does not inspect inside TLS.
+hosts", which is what the gate claims; it does not inspect inside TLS. Base64 copies of each
+dataset file are searched too (at all three alignments). Other encodings and compressed copies
+are NOT detected. Flows are joined in capture order with no TCP sequence handling, so a copy
+spread over many tiny out-of-order or retransmitted segments can be missed; a copy of 48 or more
+contiguous bytes inside one segment is always found. A capture cut by its snap length is refused.
 
 Input: classic pcap (tcpdump -w), Ethernet, Linux cooked (SLL, SLL2), BSD loopback or raw IP.
 pcapng is refused with how to convert it (editcap -F pcap). Anything unreadable fails closed.
@@ -20,6 +24,7 @@ Output: one JSON object on stdout. Exit 0 pass, 1 a dataset hit or another host,
 Stdlib only. Never run on the owner's Mac against real app data (L8-WP19 non-regression).
 """
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -57,6 +62,8 @@ def dataset_markers(root: pathlib.Path):
     for p in files:
         b = p.read_bytes()
         sh |= shingles(b)
+        for k in range(3):  # base64 of the file at each of the three byte alignments
+            sh |= shingles(base64.b64encode(b[k:]))
         hashes[hashlib.sha256(b).hexdigest().encode()] = str(p)
         if len(sh) > MAX_SHINGLES:
             raise Unusable(f"dataset too large for one check ({MAX_SHINGLES} shingles); check a sample folder")
@@ -78,6 +85,7 @@ def read_pcap(path: pathlib.Path):
         e = ">"
     else:
         raise Unusable("not a pcap file (unknown magic)")
+    snaplen = struct.unpack(e + "I", raw[16:20])[0]
     linktype = struct.unpack(e + "I", raw[20:24])[0] & 0x0FFFFFFF
     if linktype not in (LINK_ETHERNET, LINK_NULL, LINK_RAW, LINK_SLL, LINK_SLL2, LINK_RAW_ALT):
         raise Unusable(f"link type {linktype} is not read here")
@@ -85,8 +93,11 @@ def read_pcap(path: pathlib.Path):
     while off < len(raw):
         if off + 16 > len(raw):
             raise Unusable("truncated packet header")
-        _, _, incl, _ = struct.unpack(e + "IIII", raw[off:off + 16])
+        _, _, incl, orig = struct.unpack(e + "IIII", raw[off:off + 16])
         off += 16
+        # A packet cut by the snap length hides its payload, so a leak in it would read as clean.
+        if incl < orig or (snaplen and orig > snaplen):
+            raise Unusable(f"a packet was cut by the snap length ({incl} of {orig} bytes kept); capture with tcpdump -s 0")
         if off + incl > len(raw):
             raise Unusable("truncated packet")
         frames.append(raw[off:off + incl])

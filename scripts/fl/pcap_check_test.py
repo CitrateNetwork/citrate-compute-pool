@@ -41,10 +41,11 @@ def udp6_frame(src16, dst16, payload, sport=5353, dport=53):
     return eth + ip + udp + payload
 
 
-def pcap(frames, linktype=1, magic=0xA1B2C3D4):
-    out = struct.pack("<IHHiIII", magic, 2, 4, 0, 0, 65535, linktype)
+def pcap(frames, linktype=1, magic=0xA1B2C3D4, snap=None):
+    out = struct.pack("<IHHiIII", magic, 2, 4, 0, 0, snap or 65535, linktype)
     for i, f in enumerate(frames):
-        out += struct.pack("<IIII", 1700000000 + i, 0, len(f), len(f)) + f
+        kept = f[:snap] if snap else f
+        out += struct.pack("<IIII", 1700000000 + i, 0, len(kept), len(f)) + kept
     return out
 
 
@@ -143,6 +144,20 @@ class PcapCheck(unittest.TestCase):
         f.pcap.write_bytes(f.pcap.read_bytes()[:-10])
         code, out = f.run()
         self.assertEqual(code, 2)
+
+    def test_a_snaplen_cut_capture_is_refused_not_clean(self):
+        f = Fixture(self, [tcp_frame(LOCAL, COORD, DATA, dport=80)], snap=64)
+        code, out = f.run()
+        self.assertEqual(code, 2, out)
+        self.assertIn("tcpdump -s 0", out["error"])
+
+    def test_a_base64_copy_in_a_json_body_is_a_hit(self):
+        import base64
+        for k in range(3):
+            body = b'{"rows":"' + base64.b64encode(DATA[k:]) + b'"}'
+            f = Fixture(self, [tcp_frame(LOCAL, COORD, body)])
+            code, out = f.run()
+            self.assertEqual(code, 1, k)
 
 
 if __name__ == "__main__":
