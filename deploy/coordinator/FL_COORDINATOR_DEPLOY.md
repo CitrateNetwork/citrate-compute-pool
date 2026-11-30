@@ -2,7 +2,7 @@
 created: 2026-11-29T22:40:00Z
 branch: docs/v60-l8-wp25-fl-coordinator-deploy-proposal
 author: Larry Klosowski (L8 lane, Claude Opus 5.5)
-status: for review; the owner approves and runs the deploy (nothing here is deployed)
+status: infra live 2026-11-30 (droplet, firewall, DNS, Full strict rule, Origin CA cert, Caddy running); the coordinator unit stays disabled until the first-start conditions in PUBLIC_ROUND_1_DRAFT.md
 wp: L8-WP25 (AR-E11.2, F-18)
 decision: Claude lead, codex/LOG.md 2026-11-29T21:56Z (fl.citrate.ai on a new dedicated droplet)
 supersedes: the AWS and KMS custody note of L8-Q1 (owner, 2026-11-29: DigitalOcean + Cloudflare, key in 1Password)
@@ -16,7 +16,8 @@ Nothing here deploys, mints, funds or opens anything.
 
 **What stays off:**
 
-- No funding of the operator address.
+- No funding of the operator address (the WorkMarket/payout key `0xd76A...398c`). The separate
+  FRL commit key below holds r1007 testnet gas only (owner decision 2026-11-30).
 - `payoutsOpen` stays false.
 - Settlement stays `shadow`.
 
@@ -28,9 +29,11 @@ rounds on its current keystore until the paid cutover in 0.6.1. Nothing on that 
 
 | Item | Value |
 |---|---|
-| Operator address | `0xd76A68A7d491FdE6404B5F2CE596382f146b398c` (no code on 40204) |
+| Operator address | `0xd76A68A7d491FdE6404B5F2CE596382f146b398c` (no code on 40204): signs the round catalogue; the WorkMarket/payout key, stays unfunded |
 | Key reference | `op://citrate-fl-coordinator/fl-coordinator.workmarket/COORDINATOR_PRIVATE_KEY` (a reference, not a secret) |
-| 1Password reader | service account `sa-fl-coordinator`, read-only on vault `citrate-fl-coordinator`, which holds only this item |
+| FRL commit address | `0x87837B667118432D88d7cc646e44fE15B2B890F6`: sends `registerCluster` and `commitRound` on FederatedRoundLedger only (section 4b); r1007 testnet gas only |
+| FRL commit key reference | `op://citrate-fl-coordinator/fl-coordinator.frl-commit/FRL_COMMIT_PRIVATE_KEY` (a reference, not a secret) |
+| 1Password reader | service account `sa-fl-coordinator`, read-only on vault `citrate-fl-coordinator`, which holds only these two items |
 | Token location | `/etc/citrate-fl-coordinator/op.env` on the new droplet only (`root:root`, `0600`, one line `OP_SERVICE_ACCOUNT_TOKEN=...`). Never in a repo, an image, droplet user-data, shell history or chat. |
 | Chain id | the network profile's chain id (40204 on r1007) |
 
@@ -66,6 +69,7 @@ coordinator on another droplet.
 - Nothing else. Port 80 is closed: Cloudflare connects on 443 in Full (strict).
 
 **Outbound:** all. `op` reaches 1Password, and the host fetches package updates.
+ICMP outbound is allowed too (path MTU discovery and ping from the host; lead decision 2026-11-30).
 
 ```sh
 CF=$( (curl -fsS https://www.cloudflare.com/ips-v4; curl -fsS https://www.cloudflare.com/ips-v6) \
@@ -73,7 +77,7 @@ CF=$( (curl -fsS https://www.cloudflare.com/ips-v4; curl -fsS https://www.cloudf
 doctl compute firewall create --name fl-coordinator \
   --droplet-ids <droplet id> \
   --inbound-rules "protocol:tcp,ports:443,${CF} protocol:tcp,ports:22,address:<ops allowlist>" \
-  --outbound-rules "protocol:tcp,ports:all,address:0.0.0.0/0,address:::/0 protocol:udp,ports:all,address:0.0.0.0/0,address:::/0"
+  --outbound-rules "protocol:tcp,ports:all,address:0.0.0.0/0,address:::/0 protocol:udp,ports:all,address:0.0.0.0/0,address:::/0 protocol:icmp,address:0.0.0.0/0,address:::/0"
 ```
 
 Cloudflare's ranges change rarely. Re-run this when they do.
@@ -88,7 +92,16 @@ Cloudflare's ranges change rarely. Re-run this when they do.
   not change the zone-wide mode. The other Citrate records are DNS only.
 - **Origin certificate:** a Cloudflare Origin CA certificate for `fl.citrate.ai`, placed on the
   droplet as `/etc/caddy/origin/fl.citrate.ai.pem` and `/etc/caddy/origin/fl.citrate.ai.key`
-  (`root:caddy`, `0640`).
+  (`root:caddy`, `0640`). The key is `0640`, not `0600`: Caddy runs as the unprivileged `caddy`
+  user and must read it (lead decision 2026-11-30). Generate the key on the droplet and send only the
+  CSR to Cloudflare, so the key never leaves the host.
+
+Done 2026-11-30 (L8-WP25): Configuration Rule `93b8e8b1e55948cc8c3770e9f425d67e` in the zone's
+`http_config_settings` entrypoint ruleset `87a16cbe41f342e3842f3be2360e1918`
+(`(http.host eq "fl.citrate.ai")`, `ssl: strict`), and Origin CA certificate
+`70126949431057949397311864246710281126675680779` (`origin-ecc`, SAN `fl.citrate.ai` only, expires
+2029-11-29; renew before then). The API token needs Zone > Config Rules: Edit and Zone > SSL and
+Certificates: Edit, and is passed only as `op read ... | sed 's/^/Authorization: Bearer /' | curl -H @-`.
 
 Caddy site block (`/etc/caddy/Caddyfile`):
 
@@ -181,6 +194,46 @@ The binary refuses to boot when:
 - the chain id is missing or malformed;
 - the round file has a placeholder value.
 
+## 4b. The FRL commit key and its two sends
+
+The coordinator never signs a chain transaction: `citrate-fl-round intent` prints an unsigned
+`commitRound` intent, and the cluster is registered once. The operator sends both with
+`frl-send.py` (this directory), signed by the **FRL commit key**, a key of its own (owner decision
+2026-11-30), distinct from the WorkMarket/payout key above. `FederatedRoundLedger.commitRound`
+accepts only the address that registered the cluster, so this one key does both.
+
+- **Made on the droplet** (2026-11-30): `openssl ecparam -name secp256k1 -genkey` into a root-only
+  tmpfs file, piped from the droplet straight into `op item create --vault citrate-fl-coordinator -`
+  on the Mac (the owner approved Touch ID), checked through `sa-fl-coordinator` to equal the local
+  copy, then the local copy was overwritten and removed. The key was never displayed.
+- **Funding:** r1007 testnet gas only, from the public faucet (`https://faucet.citrate.ai/faucet`),
+  never from an owner-held key without the owner's own transfer. One `registerCluster` estimates at
+  195,890 gas, about 0.0002 SALT at the 1 gwei floor.
+- **Read the same way as the coordinator's key**, by `op run`, from its own reference file, and never
+  loaded into the long-running coordinator:
+
+```sh
+# /etc/citrate-fl-coordinator/frl.env (root:root, 0600): a reference only.
+FRL_COMMIT_PRIVATE_KEY=op://citrate-fl-coordinator/fl-coordinator.frl-commit/FRL_COMMIT_PRIVATE_KEY
+```
+
+- **The sender tool:** `frl-send.py` in a venv built with
+  `pip install --require-hashes --no-deps --only-binary=:all: -r frl-send.requirements.txt`. It
+  refuses any target other than the ledger, any selector other than `registerCluster` or
+  `commitRound`, any value, a key whose address is not `--from`, another chain id, and a call that
+  reverts in simulation. Without `--send` it is a dry run.
+
+```sh
+set -a; . /etc/citrate-fl-coordinator/op.env; set +a
+op run --env-file=/etc/citrate-fl-coordinator/frl.env -- \
+  /opt/frl-send/bin/python /opt/frl-send/frl-send.py --rpc https://rpc.citrate.ai --chain-id 40204 \
+  --ledger 0x25fc02fbfad9589d0dde84f858d0962bfa0253c5 \
+  --from 0x87837B667118432D88d7cc646e44fE15B2B890F6 \
+  register --salt-label citrate-public-round/1 --rules 3,4,8,32768,-32768,1,1,3600   # add --send after the owner's go
+```
+
+`PUBLIC_ROUND_1_DRAFT.md` has the exact call, its calldata and the cluster id it returns.
+
 ## 5. Health check
 
 Run after start and after every change:
@@ -208,7 +261,7 @@ L8-WP25's named test) is a follow-up PR. It will run this list plus the signatur
 |---|---|
 | `systemctl stop citrate-fl-coordinator` | the routes go away; core shows the coordinator as unreachable |
 | Remove the Cloudflare record | `fl.citrate.ai` stops resolving |
-| Revoke the `sa-fl-coordinator` token in 1Password | the key cannot be read at the next start, even with the host intact. **Always do this together with any key rotation after a suspected compromise**, then mint a new token straight into `op.env`. |
+| Revoke the `sa-fl-coordinator` token in 1Password | neither key can be read at the next start or send, even with the host intact. **Always do this together with any key rotation after a suspected compromise**, then mint a new token straight into `op.env`. |
 | Set the profile's `flCoordinator` to `null` (L0 release) | every member is back to "coordinator not published for this network yet" |
 | Destroy the droplet | nothing of the key is on its disk; the token file goes with it |
 
