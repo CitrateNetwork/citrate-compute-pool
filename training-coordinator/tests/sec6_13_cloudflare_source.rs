@@ -5,20 +5,37 @@
 //! otherwise that client address is the source, and an inbound `CF-Connecting-IP` is ignored.
 
 use axum::http::HeaderMap;
-use citrate_training_coordinator::api::{in_cloudflare_ranges, source_of};
+use citrate_training_coordinator::api::{
+    in_cloudflare_ranges, source_of, VERIFIED_PROXY_HEADER, VERIFIED_PROXY_VALUE,
+};
 use std::net::{IpAddr, SocketAddr};
 
 fn lo() -> Option<SocketAddr> {
     Some("127.0.0.1:1".parse().unwrap())
 }
 
+/// Headers as Caddy forwards them: its X-Forwarded-For, an inbound CF-Connecting-IP, and the
+/// verified-hop marker Caddy sets only on the Authenticated Origin Pulls site.
 fn headers(xff: &str, cf: Option<&str>) -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert("x-forwarded-for", xff.parse().unwrap());
     if let Some(cf) = cf {
         h.insert("cf-connecting-ip", cf.parse().unwrap());
     }
+    h.insert(VERIFIED_PROXY_HEADER, VERIFIED_PROXY_VALUE.parse().unwrap());
     h
+}
+
+/// R4 on #65: a client inside Cloudflare's ranges that connects to the origin directly (not
+/// through this zone's proxy) must not choose its source. Without Caddy's verified-hop marker
+/// (set only after Cloudflare's origin-pull client certificate verified) the header is ignored.
+#[test]
+fn without_the_verified_hop_marker_cf_connecting_ip_is_ignored() {
+    let mut h = headers("162.158.1.2", Some("198.51.100.7"));
+    h.remove(VERIFIED_PROXY_HEADER);
+    assert_eq!(source_of(lo(), &h), "162.158.1.2");
+    h.insert(VERIFIED_PROXY_HEADER, "something-else".parse().unwrap());
+    assert_eq!(source_of(lo(), &h), "162.158.1.2");
 }
 
 #[test]
