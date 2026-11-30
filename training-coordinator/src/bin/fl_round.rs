@@ -12,6 +12,7 @@
 //!                               --targets attn_q,attn_v --seed S --out start.gguf
 //! citrate-fl-round aggregate    --config round.json --ordinal N --state state.json
 //!                               --deltas DIR --start start.gguf --rpc URL --out DIR
+//!                               (URL: the coordinator's own node on loopback, SEC6-01)
 //! citrate-fl-round proof        --bundle bundle.json --deltas DIR --chunk C
 //! citrate-fl-round check-bundle --bundle bundle.json
 //! citrate-fl-round roots        --bundle bundle.json
@@ -311,6 +312,7 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("excluded {}: {}", e.job, e.reason);
             }
             let backend = RpcBelnap::new(need(&m, "rpc")?, cfg.ledger)?;
+            backend.check_node(cfg.chain_id).await?;
             let outcome = aggregate(&cfg, ordinal, contribs, excluded, &start, &backend).await?;
             let b = &outcome.bundle;
             let adapter_name = format!("merged-{}.gguf", hex::encode(b.adapter_sha256));
