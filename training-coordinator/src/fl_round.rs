@@ -429,6 +429,12 @@ pub fn collect(
                 continue;
             }
         }
+        // FL_ROUND_V2 (SEC6-01): an honest worker clips before signing, so a delta above the
+        // bound is excluded, and never reaches the precompile.
+        if !delta::within_l2(&art.values, cfg.clip_l2) {
+            out("the delta is above the round's clip bound (clip_l2)".into());
+            continue;
+        }
         if by_worker.contains_key(&r.worker) {
             out("a second contribution from the same worker".into());
             continue;

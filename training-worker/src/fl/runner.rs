@@ -496,7 +496,7 @@ impl LoraDeltaRunner {
             ));
         }
         let trained_sha = sha256_file(&out)?;
-        let values = delta::compute(&start, &trained, cfg.value_scale_log2)
+        let mut values = delta::compute(&start, &trained, cfg.value_scale_log2)
             .map_err(|e| LoraRunError::Delta(e.to_string()))?;
         if values.len() as u64 > cfg.max_values {
             return Err(LoraRunError::Delta(format!(
@@ -505,6 +505,9 @@ impl LoraDeltaRunner {
                 cfg.max_values
             )));
         }
+        // FL_ROUND_V2 (SEC6-01): clip to the round's L2 bound before committing, so the signed
+        // delta is inside it and the coordinator does not exclude it.
+        delta::clip_l2(&mut values, cfg.clip_l2);
         let delta_root = delta::delta_root(&values, cfg.chunk_dim)
             .map_err(|e| LoraRunError::Delta(e.to_string()))?;
         let artifact = Artifact {
