@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use citrate_training_coordinator::api::{lease_digest, router, Coordinator};
+use citrate_training_coordinator::delta_vault::DeltaKey;
 use citrate_training_coordinator::fl_upload::{fl_router, DeltaStore};
 use citrate_training_coordinator::job::{Capability, JobSpec};
 use citrate_training_coordinator::state::Policy;
@@ -152,7 +153,9 @@ async fn leased(name: &str, cap: u64) -> Env {
         .await
         .expect("lease");
     assert_eq!(r.status(), StatusCode::OK);
-    let store = DeltaStore::new(dir.join("deltas"), cap).expect("store");
+    // A throwaway store key (test fixture).
+    let key = DeltaKey::from_bytes(&[0x3c; 32]).expect("key");
+    let store = DeltaStore::new(dir.join("deltas"), cap, key).expect("store");
     Env {
         coord,
         store,
@@ -200,8 +203,15 @@ async fn the_leaseholder_places_its_delta_under_its_hash() {
         .await
         .expect("put");
     assert_eq!(r.status(), StatusCode::CREATED);
-    let stored = std::fs::read(e.store.path_of(&sha)).expect("stored");
-    assert_eq!(stored, bytes);
+    // SEC6-05: sealed at rest; it opens, for this round and worker, to exactly the bytes sent.
+    let raw = std::fs::read(e.store.path_of(&sha)).expect("stored");
+    assert_eq!(&raw[..4], b"CPS1");
+    assert_ne!(raw, bytes);
+    let stored = e
+        .store
+        .get(&e.cfg.round_id(0), &w1.address().to_fixed_bytes(), &sha)
+        .expect("opens");
+    assert_eq!(&stored[..], &bytes[..]);
     // The same bytes again are a no-op, not an error.
     let r = app
         .oneshot(put("fl-0", &sha, &w1, bytes))
@@ -372,21 +382,9 @@ async fn concurrent_uploads_of_one_address_never_corrupt_the_stored_artifact() {
         .expect("request");
     let a = tokio::spawn(app.clone().oneshot(slow));
     tx.send(Ok(bytes[..half].to_vec())).await.expect("send");
-    // Wait until A is streaming into its temporary file.
+    // Let A start reading its body (into its own memory buffer: no plaintext file, SEC6-05).
     let deltas = e.store.dir().to_path_buf();
-    let mut started = false;
-    for _ in 0..200 {
-        let partial = std::fs::read_dir(&deltas)
-            .expect("dir")
-            .filter_map(Result::ok)
-            .any(|d| d.file_name().to_string_lossy().ends_with(".partial"));
-        if partial {
-            started = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(started, "the slow upload never started streaming");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // Upload B: the same honest bytes, all at once. It is stored.
     let r = app
@@ -403,18 +401,21 @@ async fn concurrent_uploads_of_one_address_never_corrupt_the_stored_artifact() {
     drop(tx);
     let r = a.await.expect("join").expect("put");
     assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let stored = std::fs::read(e.store.path_of(&sha)).expect("stored");
+    let stored = e
+        .store
+        .get(&e.cfg.round_id(0), &w1.address().to_fixed_bytes(), &sha)
+        .expect("the stored artifact still opens");
     assert_eq!(
         sha256(&stored),
         sha,
         "the stored artifact no longer hashes to its address"
     );
-    assert_eq!(stored, bytes);
+    assert_eq!(&stored[..], &bytes[..]);
     let leftovers: Vec<_> = std::fs::read_dir(&deltas)
         .expect("dir")
         .filter_map(Result::ok)
         .map(|d| d.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".partial"))
+        .filter(|n| n.ends_with(".partial") || n.ends_with(".sealing"))
         .collect();
     assert!(
         leftovers.is_empty(),
