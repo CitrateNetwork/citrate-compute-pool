@@ -1,27 +1,38 @@
 //! Device join requests and the round roster built from them (L8-WP05).
 //!
 //! A round's [`RoundConfig::roster`](super::round::RoundConfig) is a fixed list of device worker
-//! keys. A device asks to be on it with one signed join file:
+//! keys. A device asks to be on it with one join file, signed twice:
 //!
 //! ```json
 //! {"v":1,"chain_id":40204,"ledger":"0x…","cluster_id":"0x…","device":"0x…",
-//!  "label":"studio-mac","issued_at":1764470000,"signature":"0x…"}
+//!  "label":"studio-mac","issued_at":1764470000,
+//!  "binding":{"wallet":"0x…","market":"0x…","signature":"0x…"},
+//!  "signature":"0x…"}
 //! ```
 //!
-//! `signature` is the device key's recoverable secp256k1 signature (65 bytes, `r || s || v` with
-//! `v` 0 or 1, the same form as every other worker signature) over [`join_digest`]. It proves the
-//! device holds the key whose address goes on the roster, and it binds the chain, the ledger and
-//! the cluster, so a join file for one cluster is refused by every other.
+//! - **`binding`** is the one-time link from the member wallet to this device worker key (owner
+//!   decision 2026-11-30): the record `citrate-fl-worker-binding/1`. The member wallet signs, with
+//!   `personal_sign` (EIP-191 over the 32-byte digest), [`binding_digest`] =
+//!   `keccak256(abi.encode(keccak256("citrate-fl-worker-binding/1"), chainid, market, worker,
+//!   wallet))`, where `market` is the network's WorkMarket and `worker` is the device key. The
+//!   wallet signature is low-`s`, `v` 27/28 or 0/1. The same record serves the worker's later use
+//!   of the binding; one binding per chain, market and device key.
+//! - **`signature`** is the device key's own recoverable signature (65 bytes, `v` 0 or 1, the form
+//!   of every other worker signature) over [`join_digest`], which covers the chain, ledger,
+//!   cluster, device, label, time, and the wallet and market of the binding. It proves the device
+//!   holds the key whose address goes on the roster, and that the device accepts the binding.
 //!
 //! The operator builds the roster with [`build_roster`] (`citrate-fl-round roster`): every file
-//! must verify, name the round's chain, ledger and cluster, and come from a different device. The
-//! roster comes out strictly ascending, so the round config's own rules hold for it. Who is
-//! admitted is the operator's choice; this module only makes sure every admitted address is a
-//! real device key that asked to join this cluster.
+//! must verify (both signatures), name the round's chain, ledger and cluster and the network's
+//! market, and come from a different device. The roster comes out strictly ascending, so the round
+//! config's own rules hold for it. Which members are admitted is the operator's choice: the
+//! operator sees each file's wallet and label, and this module only makes sure every admitted
+//! address is a real device key linked to the member wallet that signed for it.
 //!
-//! Data source: the join files the devices produced (`citrate-fl-join`, or citrate-core's device
-//! worker key). Nothing here reads a network or a chain.
+//! Data source: the join files the devices produced (citrate-core's device worker key, or
+//! `citrate-fl-join` for an operator-run worker). Nothing here reads a network or a chain.
 
+use k256::ecdsa::Signature;
 use serde::{Deserialize, Serialize};
 
 use super::belnap::MAX_N;
@@ -29,8 +40,10 @@ use super::round::{RoundConfig, MIN_PARTICIPANTS_FLOOR};
 use super::{hexser, keccak, parse_hex, Addr, B32};
 use crate::wallet::Wallet;
 
-/// Domain tag of the join digest.
+/// Domain tag of the device's join digest.
 pub const JOIN_DOMAIN: &[u8] = b"citrate-fl-join/1";
+/// Tag of the member wallet's binding record.
+pub const BINDING_TAG: &[u8] = b"citrate-fl-worker-binding/1";
 /// The only join file version.
 pub const JOIN_VERSION: u32 = 1;
 /// Longest device label, in bytes.
@@ -39,6 +52,20 @@ pub const MAX_LABEL_BYTES: usize = 64;
 pub const MAX_JOIN_FILE_BYTES: u64 = 4096;
 /// How far in the future a join file's `issued_at` may be (clock skew), in seconds.
 pub const MAX_FUTURE_SKEW_SECS: u64 = 300;
+
+/// The member wallet's one-time binding to a device worker key (`citrate-fl-worker-binding/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalletBinding {
+    /// The member wallet.
+    #[serde(with = "hexser")]
+    pub wallet: Addr,
+    /// The network's WorkMarket.
+    #[serde(with = "hexser")]
+    pub market: Addr,
+    /// `0x` hex of the wallet's 65-byte `personal_sign` over [`binding_digest`].
+    pub signature: String,
+}
 
 /// One device's signed request to be on a cluster's roster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +84,8 @@ pub struct JoinRequest {
     pub label: String,
     /// Unix seconds when the device signed.
     pub issued_at: u64,
-    /// `0x` hex of the 65-byte recoverable signature over [`join_digest`].
+    pub binding: WalletBinding,
+    /// `0x` hex of the device key's 65-byte recoverable signature over [`join_digest`].
     pub signature: String,
 }
 
@@ -67,15 +95,17 @@ pub enum JoinError {
     Version(u32),
     #[error("the device label must be 1 to {MAX_LABEL_BYTES} bytes of printable text")]
     Label,
-    #[error("the device address is zero")]
-    ZeroDevice,
-    #[error("the signature is not 65 bytes of hex")]
+    #[error("the device, wallet or market address is zero")]
+    ZeroAddress,
+    #[error("a signature is not 65 bytes of hex")]
     SignatureShape,
-    #[error("the signature does not recover to the device it names")]
+    #[error("the device signature does not recover to the device it names")]
     Signature,
+    #[error("the wallet binding is not signed by the wallet it names (or not low-s)")]
+    Binding,
     #[error("signed {secs} s in the future")]
     Future { secs: u64 },
-    #[error("the join file is for another chain, ledger or cluster")]
+    #[error("the join file is for another chain, ledger, cluster or market")]
     Scope,
     #[error("device {0} asked to join more than once")]
     Duplicate(String),
@@ -94,8 +124,57 @@ pub fn valid_label(label: &str) -> bool {
         && !label.chars().any(char::is_control)
 }
 
-/// The digest a device signs: `keccak256(JOIN_DOMAIN || v || chain_id || ledger || cluster_id ||
-/// device || keccak256(label) || issued_at)`, integers big-endian (`v` 4 bytes, the others 8).
+fn word_u64(v: u64) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[24..].copy_from_slice(&v.to_be_bytes());
+    w
+}
+
+fn word_addr(a: &Addr) -> [u8; 32] {
+    let mut w = [0u8; 32];
+    w[12..].copy_from_slice(a);
+    w
+}
+
+/// `keccak256(abi.encode(keccak256("citrate-fl-worker-binding/1"), chainid, market, worker,
+/// wallet))`: what the member wallet signs, once per chain, market and device key.
+pub fn binding_digest(chain_id: u64, market: &Addr, worker: &Addr, wallet: &Addr) -> B32 {
+    keccak(&[
+        &keccak(&[BINDING_TAG]),
+        &word_u64(chain_id),
+        &word_addr(market),
+        &word_addr(worker),
+        &word_addr(wallet),
+    ])
+}
+
+/// The EIP-191 (`personal_sign`) hash of a 32-byte message: what a wallet's signature covers.
+pub fn eip191_hash(message: &B32) -> B32 {
+    keccak(&[b"\x19Ethereum Signed Message:\n32", message])
+}
+
+/// The address a wallet's `personal_sign` signature over `message` recovers to. `v` may be 27/28
+/// or 0/1; a high-`s` signature is refused, as the market and the chain refuse it.
+pub fn recover_personal(message: &B32, sig_hex: &str) -> Result<Addr, JoinError> {
+    let mut sig = parse_hex::<65>(sig_hex).map_err(|_| JoinError::SignatureShape)?;
+    sig[64] = match sig[64] {
+        0 | 27 => 0,
+        1 | 28 => 1,
+        _ => return Err(JoinError::Binding),
+    };
+    let s = Signature::from_slice(&sig[..64]).map_err(|_| JoinError::Binding)?;
+    if s.normalize_s().is_some() {
+        return Err(JoinError::Binding);
+    }
+    Wallet::recover_address(&eip191_hash(message), &sig)
+        .map(|a| a.0)
+        .map_err(|_| JoinError::Binding)
+}
+
+/// The digest the device signs: `keccak256(JOIN_DOMAIN || v || chain_id || ledger || cluster_id
+/// || device || keccak256(label) || issued_at || wallet || market)`, integers big-endian (`v` 4
+/// bytes, the others 8).
+#[allow(clippy::too_many_arguments)]
 pub fn join_digest(
     v: u32,
     chain_id: u64,
@@ -104,6 +183,8 @@ pub fn join_digest(
     device: &Addr,
     label: &str,
     issued_at: u64,
+    wallet: &Addr,
+    market: &Addr,
 ) -> B32 {
     keccak(&[
         JOIN_DOMAIN,
@@ -114,45 +195,42 @@ pub fn join_digest(
         device,
         &keccak(&[label.as_bytes()]),
         &issued_at.to_be_bytes(),
+        wallet,
+        market,
     ])
 }
 
 impl JoinRequest {
-    /// A join request for `cluster_id`, signed by the device key `wallet`.
+    /// A join request for `cluster_id`, signed by the device key `device`, carrying the member
+    /// wallet's `binding` to that key.
     pub fn sign(
-        wallet: &Wallet,
+        device: &Wallet,
         chain_id: u64,
         ledger: Addr,
         cluster_id: B32,
         label: &str,
         issued_at: u64,
+        binding: WalletBinding,
     ) -> Result<Self, JoinError> {
         if !valid_label(label) {
             return Err(JoinError::Label);
         }
-        let device: Addr = wallet.address().0;
-        let digest = join_digest(
-            JOIN_VERSION,
-            chain_id,
-            &ledger,
-            &cluster_id,
-            &device,
-            label,
-            issued_at,
-        );
-        let sig = wallet
-            .sign_digest_recoverable(&digest)
-            .map_err(|e| JoinError::Sign(e.to_string()))?;
-        Ok(Self {
+        let mut r = Self {
             v: JOIN_VERSION,
             chain_id,
             ledger,
             cluster_id,
-            device,
+            device: device.address().0,
             label: label.to_string(),
             issued_at,
-            signature: super::hex0x(&sig),
-        })
+            binding,
+            signature: String::new(),
+        };
+        let sig = device
+            .sign_digest_recoverable(&r.digest())
+            .map_err(|e| JoinError::Sign(e.to_string()))?;
+        r.signature = super::hex0x(&sig);
+        Ok(r)
     }
 
     pub fn digest(&self) -> B32 {
@@ -164,6 +242,18 @@ impl JoinRequest {
             &self.device,
             &self.label,
             self.issued_at,
+            &self.binding.wallet,
+            &self.binding.market,
+        )
+    }
+
+    /// The binding digest this file's wallet signed.
+    pub fn binding_digest(&self) -> B32 {
+        binding_digest(
+            self.chain_id,
+            &self.binding.market,
+            &self.device,
+            &self.binding.wallet,
         )
     }
 
@@ -175,8 +265,9 @@ impl JoinRequest {
         if !valid_label(&self.label) {
             return Err(JoinError::Label);
         }
-        if self.device == [0u8; 20] {
-            return Err(JoinError::ZeroDevice);
+        let zero = [0u8; 20];
+        if self.device == zero || self.binding.wallet == zero || self.binding.market == zero {
+            return Err(JoinError::ZeroAddress);
         }
         if self.issued_at > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
             return Err(JoinError::Future {
@@ -189,15 +280,21 @@ impl JoinRequest {
         if who.0 != self.device {
             return Err(JoinError::Signature);
         }
+        if recover_personal(&self.binding_digest(), &self.binding.signature)? != self.binding.wallet
+        {
+            return Err(JoinError::Binding);
+        }
         Ok(())
     }
 }
 
-/// The roster for `config`'s chain, ledger and cluster from the devices' join requests: every
-/// request verified, in scope and from a distinct device; strictly ascending; at least
-/// `max(config.min_participants, 3)` and at most [`MAX_N`] devices.
+/// The roster for `config`'s chain, ledger and cluster, on the network whose WorkMarket is
+/// `market`, from the devices' join requests: every request verified, in scope and from a
+/// distinct device; strictly ascending; at least `max(config.min_participants, 3)` and at most
+/// [`MAX_N`] devices. One bad file refuses the whole roster.
 pub fn build_roster(
     config: &RoundConfig,
+    market: &Addr,
     requests: &[JoinRequest],
     now: u64,
 ) -> Result<Vec<Addr>, JoinError> {
@@ -207,6 +304,7 @@ pub fn build_roster(
         if r.chain_id != config.chain_id
             || r.ledger != config.ledger
             || r.cluster_id != config.cluster_id
+            || r.binding.market != *market
         {
             return Err(JoinError::Scope);
         }

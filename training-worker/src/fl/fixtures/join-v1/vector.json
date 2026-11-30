@@ -1,15 +1,22 @@
 {
-  "digest": "0xd3952d972164b63c3f2d083c918f976cfcea7658c3bc6cd165d3aa36709e356c",
-  "key_preimage": "citrate-fl-join/1 test vector key",
-  "note": "L8-WP05 join file v1 test vector; the key is keccak256(key_preimage). Test only.",
+  "binding_digest": "0x24adf1eca1769dc5f7cc6926321e3b26a9eb990586629fcbd75f64d9c75179b2",
+  "device_key_preimage": "citrate-fl-join/1 test vector device key",
+  "join_digest": "0x5a60d97a3fcb648981459633442c234db530bb2f05fae672f508ccd4d3907706",
+  "note": "L8-WP05 join file v1 test vector; each key is keccak256 of its preimage. Test only.",
   "request": {
+    "binding": {
+      "market": "0x4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+      "signature": "0xa529f21a82515b1ba0b9bef01ef64231b2f092274e42d3ef729a39ada81d53a8098381bddc66ba26687fc5c17a1a8d91bd5874a0f1b3558028724e6180423e791b",
+      "wallet": "0xd46a946b58da72206a05abf2c94abedb760e02fb"
+    },
     "chain_id": 40204,
     "cluster_id": "0x3939393939393939393939393939393939393939393939393939393939393939",
-    "device": "0xd8a433cf176005398a422d4934ee7707dac37bad",
+    "device": "0x0a539c5fc81b85bb659854d6da1da3e613d5b517",
     "issued_at": 1764460800,
     "label": "qa-device-1",
     "ledger": "0x2525252525252525252525252525252525252525",
-    "signature": "0x9e2e7a902f81b8f82bb7ae29e2a1090a39b0ece187943c4b2c7029ab335e58fe7bf82bcc694e4ec6bd6cedd36db4154621d0130f8b2b4698b9006f710cf127c901",
+    "signature": "0xaf801c306b2bf215dcd938295081d2eeffcebb2e03ff88d156b2a3c57f87e2827ff329e4ca4a90610bdce1f5485269e5a65a710ed0569de20fdf1cea629931d001",
     "v": 1
-  }
+  },
+  "wallet_key_preimage": "citrate-fl-join/1 test vector wallet key"
 }

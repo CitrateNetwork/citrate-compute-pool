@@ -4,7 +4,7 @@
 //! unsigned intent for the operator's ceremony.
 //!
 //! ```text
-//! citrate-fl-round roster       --config draft.json --joins a.json,b.json,c.json
+//! citrate-fl-round roster       --config draft.json --market 0x… --joins a.json,b.json,c.json
 //! citrate-fl-round config-hash  --config round.json [--ordinal N]
 //! citrate-fl-round jobs         --config round.json --ordinal N [--lease-secs S]
 //!                               [--data-class C]
@@ -19,8 +19,9 @@
 //! ```
 //!
 //! `roster` reads the operator's draft config (every field but the roster, which is `[]`) and the
-//! devices' join files (`citrate-fl-join`), checks every signature and that each file names the
-//! draft's chain, ledger and cluster and a different device, and prints the completed config with
+//! devices' join files, checks both signatures in each (the device key's, and the member wallet's
+//! binding to it) and that each file names the draft's chain, ledger and cluster, the network's
+//! WorkMarket (`--market`) and a different device, and prints the completed config with
 //! the roster strictly ascending. It refuses fewer than three devices.
 //!
 //! `roots` recomputes a bundle's roots and record digest from its leaves (it
@@ -107,13 +108,20 @@ fn roster(m: &BTreeMap<String, String>) -> anyhow::Result<()> {
         let body = std::fs::read_to_string(f).with_context(|| format!("read {f}"))?;
         let r: JoinRequest =
             serde_json::from_str(&body).with_context(|| format!("{f} is not a join file"))?;
-        eprintln!("{f}: device {} ({:?})", hex0x(&r.device), r.label);
+        eprintln!(
+            "{f}: device {} ({:?}), member wallet {}",
+            hex0x(&r.device),
+            r.label,
+            hex0x(&r.binding.wallet)
+        );
         requests.push(r);
     }
+    let market = citrate_training_worker::fl::parse_hex::<20>(need(m, "market")?)
+        .map_err(|e| anyhow!("--market: {e}"))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    cfg.roster = build_roster(&cfg, &requests, now).map_err(|e| anyhow!("roster: {e}"))?;
+    cfg.roster = build_roster(&cfg, &market, &requests, now).map_err(|e| anyhow!("roster: {e}"))?;
     cfg.validate()
         .map_err(|e| anyhow!("the completed config: {e}"))?;
     print(&cfg)
