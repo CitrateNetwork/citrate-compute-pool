@@ -11,6 +11,9 @@ coordinator.citrate.ai {
 	# Caddy sets X-Forwarded-For to the real client address and, with no
 	# `trusted_proxies`, ignores any inbound value. The coordinator relies on that
 	# for its per-source identity cap (PBA-L3b-001): keep it that way.
+	# SEC6-13: behind Cloudflare that client is a Cloudflare edge, so the coordinator
+	# reads the member's address from CF-Connecting-IP (passed through unchanged) only
+	# when the X-Forwarded-For client is in Cloudflare's published ranges.
 	reverse_proxy 127.0.0.1:8088
 
 	# A worker polls on a long cadence and a job can take hours, but no single

@@ -51,7 +51,10 @@ fn cf_connecting_ip_from_a_non_cloudflare_client_is_ignored() {
 
 #[test]
 fn a_cloudflare_client_with_no_or_a_bad_header_stays_the_edge_address() {
-    assert_eq!(source_of(lo(), &headers("162.158.1.2", None)), "162.158.1.2");
+    assert_eq!(
+        source_of(lo(), &headers("162.158.1.2", None)),
+        "162.158.1.2"
+    );
     assert_eq!(
         source_of(lo(), &headers("162.158.1.2", Some("not an address"))),
         "162.158.1.2"
@@ -60,10 +63,24 @@ fn a_cloudflare_client_with_no_or_a_bad_header_stays_the_edge_address() {
 
 #[test]
 fn the_published_ranges_are_cloudflares() {
-    for ip in ["173.245.48.1", "104.16.0.1", "172.71.255.255", "131.0.72.9", "2a06:98c7::1", "2c0f:f248::1"] {
+    for ip in [
+        "173.245.48.1",
+        "104.16.0.1",
+        "172.71.255.255",
+        "131.0.72.9",
+        "2a06:98c7::1",
+        "2c0f:f248::1",
+    ] {
         assert!(in_cloudflare_ranges(ip.parse::<IpAddr>().unwrap()), "{ip}");
     }
-    for ip in ["198.51.100.7", "104.32.0.1", "172.72.0.1", "127.0.0.1", "2001:db8::1", "2a06:98d0::1"] {
+    for ip in [
+        "198.51.100.7",
+        "104.32.0.1",
+        "172.72.0.1",
+        "127.0.0.1",
+        "2001:db8::1",
+        "2a06:98d0::1",
+    ] {
         assert!(!in_cloudflare_ranges(ip.parse::<IpAddr>().unwrap()), "{ip}");
     }
 }
