@@ -107,10 +107,23 @@ Caddy site block (`/etc/caddy/Caddyfile`):
 
 ```caddyfile
 fl.citrate.ai {
-    tls /etc/caddy/origin/fl.citrate.ai.pem /etc/caddy/origin/fl.citrate.ai.key
+    tls /etc/caddy/origin/fl.citrate.ai.pem /etc/caddy/origin/fl.citrate.ai.key {
+        protocols tls1.3
+        curves x25519mlkem768 x25519
+    }
     reverse_proxy 127.0.0.1:8088
 }
 ```
+
+**Post-quantum TLS (SEC6-05, lead decision 2026-11-30).** The worker dials the coordinator with
+rustls on aws-lc-rs, TLS 1.3 only, and offers ONLY the hybrid group X25519MLKEM768
+(`training-worker/src/tls.rs`, `KxPolicy::HybridOnly`): Cloudflare's edge offers it, and a peer
+without it fails the handshake, so a member's delta never crosses a classical key exchange. The
+origin (Caddy, Go's crypto/tls) is TLS 1.3 only and prefers the same group for Cloudflare's
+connection to it; X25519 stays listed there so the origin never goes dark if Cloudflare's origin
+pull drops to classical. Reroll-day check (owner list), from any machine with OpenSSL 3.5 or later:
+`openssl s_client -connect fl.citrate.ai:443 -tls1_3 -groups X25519MLKEM768 </dev/null` must
+complete the handshake and print `Negotiated TLS1.3 group: X25519MLKEM768`.
 
 ## 4. The unit: `citrate-fl-coordinator.service`
 
