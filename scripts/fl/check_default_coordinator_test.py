@@ -56,6 +56,20 @@ class Check(unittest.TestCase):
         with self.assertRaises(cdc.Failed):
             cdc.canonical_json({"x": 1.5})
 
+    def test_integers_wider_than_64_bits_are_refused(self):
+        self.assertEqual(cdc.canonical_json([(1 << 64) - 1, -(1 << 63)]), "[18446744073709551615,-9223372036854775808]")
+        for v in (1 << 64, -(1 << 63) - 1):
+            with self.assertRaises(cdc.Failed):
+                cdc.canonical_json({"n": v})
+
+    def test_a_redirect_is_refused(self):
+        import urllib.request
+        h = cdc._NoRedirect()
+        req = urllib.request.Request("https://fl.citrate.example/v1/rounds")
+        with self.assertRaises(cdc.Failed) as e:
+            h.redirect_request(req, None, 302, "Found", {}, "http://evil.example/v1/rounds")
+        self.assertIn("follows no redirect", str(e.exception))
+
     def test_a_signed_shadow_catalogue_passes(self):
         code, out = self.run_check(fixture())
         self.assertEqual(code, 0, out)

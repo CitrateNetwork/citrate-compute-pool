@@ -34,6 +34,9 @@ def canonical_json(v) -> str:
     if isinstance(v, bool) or v is None or isinstance(v, str):
         return json.dumps(v, ensure_ascii=False)
     if isinstance(v, int):
+        # serde_json's integers are i64 or u64; anything wider has no single spelling.
+        if not -(1 << 63) <= v < (1 << 64):
+            raise Failed(f"{v} does not fit a 64-bit integer")
         return str(v)
     if isinstance(v, float):
         raise Failed(f"{v} is not an integer")
@@ -62,9 +65,19 @@ def recover(envelope: dict) -> str:
 USER_AGENT = "citrate-check-default-coordinator/1"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is refused: it could leave https or the coordinator's host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Failed(f"{req.full_url} redirects to {newurl}; the check follows no redirect")
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def get_json(url: str):
     req = urllib.request.Request(url, headers={"user-agent": USER_AGENT, "accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with _OPENER.open(req, timeout=20) as r:
         if r.status != 200:
             raise Failed(f"{url} answered {r.status}")
         return json.loads(r.read())
