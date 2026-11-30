@@ -15,7 +15,7 @@
     "issued_at": 1764460800,
     "label": "qa-device-1",
     "ledger": "0x2525252525252525252525252525252525252525",
-    "signature": "0xaf801c306b2bf215dcd938295081d2eeffcebb2e03ff88d156b2a3c57f87e2827ff329e4ca4a90610bdce1f5485269e5a65a710ed0569de20fdf1cea629931d001",
+    "signature": "0x873160423a437ff9e42e456a0f81bbf7aa133c5451ae23b06f5d707c9ce7126b239ca65e4cd97db33293d0387e8c645777eb8e1919a9188b868609718f4011ca00",
     "v": 1
   },
   "wallet_key_preimage": "citrate-fl-join/1 test vector wallet key"

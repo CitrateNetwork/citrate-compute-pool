@@ -17,13 +17,14 @@
 //!   wallet))`, where `market` is the network's WorkMarket and `worker` is the device key. The
 //!   wallet signature is low-`s`, `v` 27/28 or 0/1. The same record serves the worker's later use
 //!   of the binding; one binding per chain, market and device key.
-//! - **`signature`** is the device key's own recoverable signature (65 bytes, `v` 0 or 1, the form
-//!   of every other worker signature) over [`join_digest`], which covers the chain, ledger,
+//! - **`signature`** is the device key's own recoverable signature (65 bytes, low `s`), EIP-191
+//!   over [`join_digest`] like the worker's other off-chain signatures (the key also signs
+//!   transactions, so it never signs a raw 32-byte value); the digest covers the chain, ledger,
 //!   cluster, device, label, time, and the wallet and market of the binding. It proves the device
 //!   holds the key whose address goes on the roster, and that the device accepts the binding.
 //!
 //! The operator builds the roster with [`build_roster`] (`citrate-fl-round roster`): every file
-//! must verify (both signatures), name the round's chain, ledger and cluster and the network's
+//! must verify (both signatures), be at most [`MAX_AGE_SECS`] old, name the round's chain, ledger and cluster and the network's
 //! market, and come from a different device. The roster comes out strictly ascending, so the round
 //! config's own rules hold for it. Which members are admitted is the operator's choice: the
 //! operator sees each file's wallet and label, and this module only makes sure every admitted
@@ -52,6 +53,8 @@ pub const MAX_LABEL_BYTES: usize = 64;
 pub const MAX_JOIN_FILE_BYTES: u64 = 4096;
 /// How far in the future a join file's `issued_at` may be (clock skew), in seconds.
 pub const MAX_FUTURE_SKEW_SECS: u64 = 300;
+/// How old a join file may be when the roster is built: re-admission needs a fresh file.
+pub const MAX_AGE_SECS: u64 = 30 * 86_400;
 
 /// The member wallet's one-time binding to a device worker key (`citrate-fl-worker-binding/1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +108,8 @@ pub enum JoinError {
     Binding,
     #[error("signed {secs} s in the future")]
     Future { secs: u64 },
+    #[error("signed {secs} s ago; a join file is good for {MAX_AGE_SECS} s, ask the device for a new one")]
+    Stale { secs: u64 },
     #[error("the join file is for another chain, ledger, cluster or market")]
     Scope,
     #[error("device {0} asked to join more than once")]
@@ -117,11 +122,19 @@ pub enum JoinError {
     Sign(String),
 }
 
-/// Printable text, no control characters, within the length bound.
+/// Unicode format characters that can make text render differently from its bytes (bidi
+/// overrides and isolates, zero-width characters, the BOM, soft hyphen).
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+}
+
+/// Printable text, no control or format characters, within the length bound.
 pub fn valid_label(label: &str) -> bool {
     !label.trim().is_empty()
         && label.len() <= MAX_LABEL_BYTES
-        && !label.chars().any(char::is_control)
+        && !label.chars().any(|c| c.is_control() || is_format_char(c))
 }
 
 fn word_u64(v: u64) -> [u8; 32] {
@@ -227,7 +240,7 @@ impl JoinRequest {
             signature: String::new(),
         };
         let sig = device
-            .sign_digest_recoverable(&r.digest())
+            .sign_digest_recoverable(&eip191_hash(&r.digest()))
             .map_err(|e| JoinError::Sign(e.to_string()))?;
         r.signature = super::hex0x(&sig);
         Ok(r)
@@ -274,11 +287,11 @@ impl JoinRequest {
                 secs: self.issued_at - now,
             });
         }
-        let sig = parse_hex::<65>(&self.signature).map_err(|_| JoinError::SignatureShape)?;
-        let who =
-            Wallet::recover_address(&self.digest(), &sig).map_err(|_| JoinError::Signature)?;
-        if who.0 != self.device {
-            return Err(JoinError::Signature);
+        parse_hex::<65>(&self.signature).map_err(|_| JoinError::SignatureShape)?;
+        match recover_personal(&self.digest(), &self.signature) {
+            Ok(who) if who == self.device => {}
+            Ok(_) | Err(JoinError::Binding) => return Err(JoinError::Signature),
+            Err(e) => return Err(e),
         }
         if recover_personal(&self.binding_digest(), &self.binding.signature)? != self.binding.wallet
         {
@@ -286,6 +299,17 @@ impl JoinRequest {
         }
         Ok(())
     }
+}
+
+/// [`JoinRequest::verify`] plus the age bound: what the roster step checks.
+fn verify_fresh(r: &JoinRequest, now: u64) -> Result<(), JoinError> {
+    r.verify(now)?;
+    if now > r.issued_at.saturating_add(MAX_AGE_SECS) {
+        return Err(JoinError::Stale {
+            secs: now - r.issued_at,
+        });
+    }
+    Ok(())
 }
 
 /// The roster for `config`'s chain, ledger and cluster, on the network whose WorkMarket is
@@ -300,7 +324,7 @@ pub fn build_roster(
 ) -> Result<Vec<Addr>, JoinError> {
     let mut roster: Vec<Addr> = Vec::with_capacity(requests.len());
     for r in requests {
-        r.verify(now)?;
+        verify_fresh(r, now)?;
         if r.chain_id != config.chain_id
             || r.ledger != config.ledger
             || r.cluster_id != config.cluster_id

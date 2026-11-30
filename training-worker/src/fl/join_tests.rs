@@ -72,7 +72,11 @@ fn join(n: u8, cfg: &RoundConfig) -> JoinRequest {
 
 /// Re-sign `r` with its device key after a field was changed on purpose.
 fn resign(n: u8, mut r: JoinRequest) -> JoinRequest {
-    r.signature = hex0x(&device(n).sign_digest_recoverable(&r.digest()).expect("sign"));
+    r.signature = hex0x(
+        &device(n)
+            .sign_digest_recoverable(&eip191_hash(&r.digest()))
+            .expect("sign"),
+    );
     r
 }
 
@@ -144,7 +148,7 @@ fn a_request_naming_another_device_is_refused() {
     // Signed by device 2 over device 1's fields: still refused.
     let d1 = join(1, &cfg);
     let sig = device(2)
-        .sign_digest_recoverable(&d1.digest())
+        .sign_digest_recoverable(&eip191_hash(&d1.digest()))
         .expect("sign");
     let mut forged = d1.clone();
     forged.signature = hex0x(&sig);
@@ -248,6 +252,10 @@ fn labels_are_short_printable_text() {
     assert!(!valid_label("   "));
     assert!(!valid_label("a\nb"));
     assert!(!valid_label("a\u{1b}[31m"));
+    assert!(!valid_label("cam\u{202E}gpj.exe"), "bidi override");
+    assert!(!valid_label("a\u{200B}b"), "zero width space");
+    assert!(!valid_label("\u{FEFF}studio"), "BOM");
+    assert!(valid_label("Küche-Mac 2"), "ordinary non-ASCII text is fine");
     let cfg = draft();
     let b = bind(&member(1), cfg.chain_id, MARKET, device(1).address().0);
     assert_eq!(
@@ -430,4 +438,41 @@ fn write_join_v1_vector() {
     });
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/fl/fixtures/join-v1/vector.json");
     std::fs::write(path, serde_json::to_string_pretty(&v).expect("json") + "\n").expect("write");
+}
+
+#[test]
+fn the_device_signature_is_eip191_and_raw_digest_signatures_are_refused() {
+    let cfg = draft();
+    let mut r = join(1, &cfg);
+    let raw = device(1).sign_digest_recoverable(&r.digest()).expect("sign");
+    r.signature = hex0x(&raw);
+    assert_eq!(r.verify(NOW), Err(JoinError::Signature));
+}
+
+#[test]
+fn a_high_s_device_signature_is_refused() {
+    let cfg = draft();
+    let mut r = join(1, &cfg);
+    let sig = parse_hex::<65>(&r.signature).expect("hex");
+    let s = Signature::from_slice(&sig[..64]).expect("sig");
+    let (r_part, s_part) = s.split_scalars();
+    let high = Signature::from_scalars(r_part, -*s_part).expect("high s");
+    let mut hs = [0u8; 65];
+    hs[..64].copy_from_slice(&high.to_bytes());
+    hs[64] = sig[64] ^ 1;
+    r.signature = hex0x(&hs);
+    assert_eq!(r.verify(NOW), Err(JoinError::Signature));
+}
+
+#[test]
+fn a_join_file_older_than_the_age_bound_is_refused_by_the_roster() {
+    let cfg = draft();
+    let reqs: Vec<JoinRequest> = [1u8, 2, 3].iter().map(|n| join(*n, &cfg)).collect();
+    build_roster(&cfg, &MARKET, &reqs, NOW + MAX_AGE_SECS).expect("at the bound");
+    assert_eq!(
+        build_roster(&cfg, &MARKET, &reqs, NOW + MAX_AGE_SECS + 1),
+        Err(JoinError::Stale {
+            secs: MAX_AGE_SECS + 1
+        })
+    );
 }
