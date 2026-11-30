@@ -641,3 +641,45 @@ async fn the_own_node_must_be_on_the_rounds_chain_with_its_ledger() {
         r => panic!("a node without the round's ledger must be refused: {r:?}"),
     }
 }
+
+/// SEC6-01 (R4 note on #66): no row leaves the coordinator before `check_node` has passed on this
+/// backend: `aggregate` refuses, and makes no request, until then.
+#[tokio::test]
+async fn rows_are_never_sent_before_the_node_is_checked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let ret = encode_bytes_call("belnapAggregate(bytes)", &[4, 5, 6])[4..].to_vec();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| {
+            let ret = ret.clone();
+            let seen = seen.clone();
+            async move {
+                let result = match req["method"].as_str() {
+                    Some("eth_chainId") => "0x9d0c".to_string(),
+                    Some("eth_getCode") => "0x6080".to_string(),
+                    _ => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        hex0x(&ret)
+                    }
+                };
+                axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let b = RpcBelnap::new(format!("http://{addr}/"), [0x11; 20]).expect("rpc");
+    match b.aggregate(&[1, 2, 3]).await {
+        Err(RoundError::Node(m)) => assert!(m.contains("not been checked"), "{m}"),
+        r => panic!("rows sent before the node was checked: {r:?}"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no eth_call before the check");
+    b.check_node(40204).await.expect("check");
+    assert_eq!(b.aggregate(&[1, 2, 3]).await.expect("aggregate"), vec![4, 5, 6]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
