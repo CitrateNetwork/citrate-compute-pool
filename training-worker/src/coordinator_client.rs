@@ -131,7 +131,8 @@ impl CoordinatorClient {
             // coordinator hangs the poll loop forever) and follows
             // redirects (a 3xx could re-POST a signed body off-gate).
             // Use the redirect-safe, timeout-bounded builder.
-            http: crate::outbound::redirect_safe_client(Duration::from_secs(30)),
+            // SEC6-05: member data, so X25519MLKEM768 only (no classical fallback).
+            http: crate::outbound::member_data_client(Duration::from_secs(30)),
             wallet,
             backoff: Backoff::default(),
             heartbeat_every: Duration::from_secs(HEARTBEAT_INTERVAL_SECS),

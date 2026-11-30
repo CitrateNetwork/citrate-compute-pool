@@ -144,10 +144,36 @@ fn is_loopback_host(host: &str) -> bool {
 ///   loop indefinitely.
 /// - `.expect()` not `.unwrap_or_default()` — the default client follows
 ///   redirects, so falling back to it would fail OPEN (CP-B-012).
+///
+/// TLS (SEC6-05): rustls on aws-lc-rs, TLS 1.3 only, X25519MLKEM768 first with a classical
+/// fallback ([`crate::tls::KxPolicy::PreferHybrid`]): for public reads only. Member data goes
+/// through [`member_data_client`].
 pub fn redirect_safe_client(timeout: std::time::Duration) -> reqwest::Client {
+    client_with_tls(
+        timeout,
+        crate::tls::client_config(crate::tls::KxPolicy::PreferHybrid)
+            .expect("failed to build the post-quantum TLS config"),
+    )
+}
+
+/// [`redirect_safe_client`] for member data (the coordinator path: registration, leases, the
+/// delta upload): X25519MLKEM768 ONLY, so a classical-only peer fails the handshake rather than
+/// carry a member's delta over a classical key exchange on this hop (SEC6-05; the hop after a
+/// TLS-terminating proxy is the deploy's to enforce, see `tls.rs`).
+pub fn member_data_client(timeout: std::time::Duration) -> reqwest::Client {
+    client_with_tls(
+        timeout,
+        crate::tls::client_config(crate::tls::KxPolicy::HybridOnly)
+            .expect("failed to build the post-quantum TLS config"),
+    )
+}
+
+/// A redirect-safe, timeout-bounded client over `tls` (a config from [`crate::tls`]).
+pub fn client_with_tls(timeout: std::time::Duration, tls: rustls::ClientConfig) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
+        .use_preconfigured_tls(tls)
         .build()
         .expect("failed to build redirect-safe outbound HTTP client")
 }
