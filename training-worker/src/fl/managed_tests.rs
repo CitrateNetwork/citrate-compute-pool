@@ -276,3 +276,45 @@ async fn a_managed_worker_declines_anything_but_a_federated_round() {
     assert!(format!("{err}").contains("federated LoRA rounds only"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// SEC6-11 (INFO, private citrate-security #233): a decline reason can name a local path (the
+/// runner's `NotStaged { path }`, `HashMismatch { path }`, a mount read error). Core reads the events
+/// file into the app, so no event detail carries the dataset mount or the worker store path; each
+/// is replaced by a label at emit time. The runner's own messages (stderr) are unchanged.
+#[tokio::test]
+async fn event_details_never_carry_the_dataset_mount_or_store_path() {
+    let dir = tmp("scrub");
+    let mut v = good();
+    v["eventsFile"] = serde_json::json!(dir.join("events.jsonl"));
+    v["trainer"] = serde_json::json!(dir.join("no-such-trainer"));
+    let c = parse(&v).expect("parse");
+    let events = Arc::new(WorkerEventLog::open(&c.events_file).expect("events"));
+    let w = ManagedWorker::new(&c, test_wallet(), events);
+    let round = format!("0x{}", "cd".repeat(32));
+    let job = JobSpec::new(
+        "fl-8-0",
+        Capability::Federated,
+        serde_json::json!({"task": "lora_delta", "round_id": round}),
+    );
+    let mount = c.dataset_mount.display().to_string();
+    let store = c.store.display().to_string();
+    w.observe(PollStep::Leased(&job));
+    for msg in [
+        format!("base model is not staged at {store}/models/aa.gguf: not found"),
+        format!("dataset is not staged at {mount}: permission denied"),
+    ] {
+        let err = anyhow::anyhow!(msg);
+        w.observe(PollStep::Failed {
+            job: &job.id,
+            error: &err,
+        });
+    }
+    let evs = read_events(&c.events_file);
+    let details: Vec<&str> = evs.iter().map(|e| e.detail.as_str()).collect();
+    for d in &details {
+        assert!(!d.contains(&mount) && !d.contains(&store), "a local path in {d:?}");
+    }
+    assert!(details.iter().any(|d| d.contains("<worker store>/models/aa.gguf")), "{details:?}");
+    assert!(details.iter().any(|d| d.contains("staged at <dataset mount>")), "{details:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
