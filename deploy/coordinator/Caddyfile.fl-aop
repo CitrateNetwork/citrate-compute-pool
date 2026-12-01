@@ -1,0 +1,16 @@
+# Dedicated fl.citrate.ai host, after Cloudflare Authenticated Origin Pulls is enabled.
+# Replace only this site's existing block. Do not apply to coordinator.citrate.ai.
+fl.citrate.ai {
+	tls /etc/caddy/origin/fl.citrate.ai.pem /etc/caddy/origin/fl.citrate.ai.key {
+		protocols tls1.3
+		curves x25519mlkem768
+		client_auth {
+			mode require_and_verify
+			trusted_ca_cert_file /etc/caddy/cloudflare-origin-pull-ca.pem
+		}
+	}
+	reverse_proxy 127.0.0.1:8088 {
+		# Replace any inbound marker only after the origin-pull client cert verifies.
+		header_up X-Citrate-Verified-Proxy cloudflare-aop
+	}
+}
