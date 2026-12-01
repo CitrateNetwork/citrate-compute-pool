@@ -59,6 +59,33 @@ coordinator on another droplet.
 | Users | `citrate-fl` (system user, no shell, home `/var/lib/citrate-fl-coordinator`) |
 | Software | `citrate-training-coordinator` (built from citrate-compute-pool at the reviewed commit), Caddy, and the 1Password CLI `op` from 1Password's signed apt repository |
 
+## 1b. The coordinator's own Citrate node (SEC6-01, lead decision 2026-11-30)
+
+Aggregation sends every member's rows to a Citrate node's `0x0110` precompile, so the
+coordinator aggregates only through its OWN node on this droplet: `citrate-fl-round aggregate`
+refuses any `--rpc` that is not loopback, and checks that the node is on the round's chain and
+has the round's ledger before it sends a row (compute-pool #66). A challenge runs the same
+precompile, so the result replays byte for byte.
+
+- **Size.** A Citrate node needs at least 4 vCPU, 8 GiB and 100 GiB of persistent SSD
+  (citrate-chain `docs/ops/PRODUCER_OPERATOR_RUNBOOK.md` section 1). Resize the droplet to at
+  least `s-4vcpu-8gb` with a 100 GiB volume before the node is installed.
+- **Role.** A plain full node of the TOK1B chain: no mining or producing, no validator key, no
+  wallet. RPC stays on its default `127.0.0.1:8545` (citrate-chain `node/src/config.rs`); never
+  on a public address and never behind Caddy.
+- **Network.** It syncs over outbound P2P (the firewall's outbound rule already allows it). No
+  inbound rule is added: a non-producing node does not need inbound TCP 30303.
+- **When.** Installed with the 0.6.0 release on the TOK1B genesis (reroll day), never against
+  r1007. The aggregation step in section 7 waits until it has synced.
+- **Check before the first aggregation:**
+
+  ```sh
+  curl -fsS -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"eth_syncing","params":[]}' http://127.0.0.1:8545
+  # then: citrate-fl-round aggregate ... --rpc http://127.0.0.1:8545
+  # (it refuses a node on another chain or without the round's ledger before sending any row)
+  ```
+
 ## 2. DigitalOcean cloud firewall `fl-coordinator`
 
 **Inbound:**
@@ -146,6 +173,13 @@ CITRATE_COORDINATOR_OPERATOR_KEY=op://citrate-fl-coordinator/fl-coordinator.work
 ```
 
 ```ini
+# Once, before the first start (SEC6-05): the delta store key, owner-only, made on the host.
+#   install -o citrate-fl -g citrate-fl -m 0400 /dev/null /etc/citrate-fl-coordinator/delta.key
+#   head -c 32 /dev/urandom > /etc/citrate-fl-coordinator/delta.key
+# Losing it makes the stored deltas unreadable (they are deleted after 30 days anyway); back it
+# up to 1Password as a file attachment only if the owner wants challenge proofs to survive a
+# rebuilt host.
+
 # /etc/systemd/system/citrate-fl-coordinator.service
 [Unit]
 Description=Citrate FL round coordinator (fl.citrate.ai)
@@ -162,6 +196,9 @@ Environment=CITRATE_COORDINATOR_STATE=/var/lib/citrate-fl-coordinator/state.json
 Environment=CITRATE_COORDINATOR_JOBS=/var/lib/citrate-fl-coordinator/jobs.json
 Environment=CITRATE_COORDINATOR_FL_ROUNDS=/var/lib/citrate-fl-coordinator/rounds.json
 Environment=CITRATE_COORDINATOR_FL_DELTA_DIR=/var/lib/citrate-fl-coordinator/deltas
+# SEC6-05: deltas are sealed at rest (CPS-1) under this 32-byte key and deleted 30 days after
+# their round closes. Created once on the droplet (below); the key never leaves the host.
+Environment=CITRATE_COORDINATOR_FL_DELTA_KEY_FILE=/etc/citrate-fl-coordinator/delta.key
 Environment=CITRATE_COORDINATOR_OPERATOR_ADDRESS=0xd76A68A7d491FdE6404B5F2CE596382f146b398c
 Environment=CITRATE_COORDINATOR_CHAIN_ID=40204
 # op run resolves the reference into CITRATE_COORDINATOR_OPERATOR_KEY, and `env -u` keeps the
@@ -342,5 +379,8 @@ Run in this order. Each step names who does it; nothing starts on a guess.
 8. **The owner's start approval, then the first start (L8).** `systemctl enable --now
    citrate-fl-coordinator`, then the section 5 health check, the signature check, and a Train
    together read from one of the three devices.
+9. **The coordinator's own node (ops + L8), before the round closes.** Section 1b: the droplet
+   resized, the node installed on the new chain and synced (`eth_syncing` false). Aggregation
+   runs only against it (`--rpc http://127.0.0.1:8545`).
 
 Payouts, `payoutsOpen` and settlement stay off throughout.

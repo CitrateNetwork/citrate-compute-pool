@@ -1,0 +1,19 @@
+# created: 2026-11-30 | branch: feat/v60-l8-sec605b-sealed-deltas | author: Larry Klosowski | status: active
+# citrate-compute-pool gitleaks config (read by the merge-gate secret-scan job when present).
+# Extends gitleaks' default rules; adds exactly one allowlist, scoped by rule, file and match.
+# Same allowlist as citrate-cluster (2fb60c9), for the same dependency (citrate-pqc's libcrux).
+
+[extend]
+useDefault = true
+
+# SEC6-05b: generic-api-key reads the crate name `libcrux-secrets` in a Cargo.lock dependency
+# list as a keyword ("secrets") followed by a value (the next crate name). Only that rule, only
+# Cargo.lock, and only when the matched text is the libcrux-secrets entry followed by another
+# quoted crate name; any other generic-api-key hit in Cargo.lock still fails.
+[[allowlists]]
+description = "Cargo.lock: the crate name libcrux-secrets in a dependency list is not a secret"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)Cargo\.lock$''']
+regexTarget = "match"
+regexes = ['''^libcrux-secrets",\s*"[a-z0-9_-]+"$''']

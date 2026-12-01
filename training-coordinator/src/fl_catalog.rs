@@ -43,13 +43,13 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, State as AxumState};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use citrate_training_worker::fl::manifest_v1::valid_data_class;
 use citrate_training_worker::fl::round::LoraDeltaPayload;
-use citrate_training_worker::fl::{hex0x, keccak, sha256, B32};
+use citrate_training_worker::fl::{hex0x, keccak, sha256, Addr, B32};
 use citrate_training_worker::wallet::Wallet;
 use ethereum_types::H160;
 use parking_lot::Mutex;
@@ -74,6 +74,19 @@ pub const MAX_BUNDLE_BYTES: u64 = 64 << 20;
 pub const MAX_ADAPTER_BYTES: u64 = 1 << 30;
 /// Bytes of verified adapters kept in memory (oldest dropped first).
 const ADAPTER_CACHE_BYTES: usize = 1 << 30;
+/// SEC6-02: a group round's adapter fetch carries these two headers: a unix-seconds timestamp and
+/// a recoverable signature, by a roster device key, over [`adapter_fetch_digest`].
+pub const FETCH_TS_HEADER: &str = "x-citrate-timestamp";
+pub const FETCH_SIG_HEADER: &str = "x-citrate-signature";
+/// How far a fetch's timestamp may be from the coordinator's clock, either way.
+pub const FETCH_WINDOW_SECS: u64 = 300;
+const ADAPTER_FETCH_DOMAIN: &[u8] = b"citrate-fl-adapter-fetch/1";
+
+/// `keccak256("citrate-fl-adapter-fetch/1" ‖ round_id ‖ be64(timestamp))`: what a roster device
+/// key signs to download a group round's merged adapter (SEC6-02).
+pub fn adapter_fetch_digest(round: &B32, timestamp: u64) -> B32 {
+    keccak(&[ADAPTER_FETCH_DOMAIN, round, &timestamp.to_be_bytes()])
+}
 const EIP191_PREFIX: &[u8] = b"\x19Ethereum Signed Message:\n32";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +203,9 @@ pub enum CatalogError {
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     entries: BTreeMap<B32, RoundCatalogEntry>,
+    /// Each round's roster (from its jobs' config), for the group-round fetch check (SEC6-02).
+    /// Not on the wire.
+    rosters: BTreeMap<B32, Vec<Addr>>,
 }
 
 /// Parse a `0x` + 64-hex value strictly (one spelling per round id).
@@ -221,6 +237,7 @@ impl Catalog {
     /// stops the boot instead of publishing a partial or wrong catalogue.
     pub fn build(metas: &[RoundMeta], state: &State) -> Result<Self, CatalogError> {
         let mut entries = BTreeMap::new();
+        let mut rosters = BTreeMap::new();
         for m in metas {
             let bad = |why: &str| CatalogError::Round(m.round_id.clone(), why.to_string());
             let id = parse_b32(&m.round_id).ok_or_else(|| bad("roundId is not 0x + 64 hex"))?;
@@ -302,6 +319,7 @@ impl Catalog {
             let (p, lease_secs) =
                 found.ok_or_else(|| bad("no valid lora_delta job in the coordinator state"))?;
             let cfg = &p.config;
+            rosters.insert(id, cfg.roster.clone());
             entries.insert(
                 id,
                 RoundCatalogEntry {
@@ -324,11 +342,16 @@ impl Catalog {
                 },
             );
         }
-        Ok(Self { entries })
+        Ok(Self { entries, rosters })
     }
 
     pub fn get(&self, id: &B32) -> Option<&RoundCatalogEntry> {
         self.entries.get(id)
+    }
+
+    /// The round's roster (device keys, ascending).
+    pub fn roster(&self, id: &B32) -> Option<&[Addr]> {
+        self.rosters.get(id).map(Vec::as_slice)
     }
 
     /// Entries in ascending round id order.
@@ -976,11 +999,58 @@ async fn detail(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>)
     )
 }
 
-async fn adapter(AxumState(app): AxumState<Shared>, UrlPath(id): UrlPath<String>) -> Response {
+/// SEC6-02: a group round's result goes only to its roster. The fetch must carry a timestamp
+/// within [`FETCH_WINDOW_SECS`] of now and a signature over [`adapter_fetch_digest`] that recovers
+/// to a device key on the round's roster.
+fn roster_fetch_check(app: &CatalogApp, round: &B32, headers: &HeaderMap) -> Result<(), Miss> {
+    const ASK: &str = "a group round's result is served only to its roster: sign the fetch with this computer's device key";
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let ts: u64 = text(FETCH_TS_HEADER)
+        .and_then(|t| t.trim().parse().ok())
+        .ok_or((StatusCode::UNAUTHORIZED, ASK))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if ts.abs_diff(now) > FETCH_WINDOW_SECS {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "the fetch's timestamp is not current",
+        ));
+    }
+    let sig = text(FETCH_SIG_HEADER)
+        .and_then(|s| hex::decode(s.trim().trim_start_matches("0x")).ok())
+        .ok_or((StatusCode::UNAUTHORIZED, ASK))?;
+    let who = Wallet::recover_address(&adapter_fetch_digest(round, ts), &sig)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, ASK))?;
+    let on_roster = app
+        .catalog
+        .roster(round)
+        .is_some_and(|r| r.binary_search(&who.to_fixed_bytes()).is_ok());
+    if on_roster {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            "this key is not on the round's roster",
+        ))
+    }
+}
+
+async fn adapter(
+    AxumState(app): AxumState<Shared>,
+    UrlPath(id): UrlPath<String>,
+    headers: HeaderMap,
+) -> Response {
     let (key, entry) = match entry_of(&app, &id) {
         Ok(x) => x,
         Err((code, msg)) => return err(code, msg),
     };
+    if entry.kind == RoundKind::Group {
+        if let Err((code, msg)) = roster_fetch_check(&app, &key, &headers) {
+            return err(code, msg);
+        }
+    }
     let p = match published_off_runtime(&app, key, entry).await {
         Ok(Some(p)) => p,
         Ok(None) => {
