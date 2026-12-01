@@ -14,6 +14,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  fl-aop-caddy:
+    name: FL AOP Caddy config
+    runs-on: ubuntu-latest
+    container: caddy:2.11.9-alpine
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install test interpreters
+        run: apk add --no-cache python3 openssl
+      - name: Validate dedicated host and wrong-zone rejection
+        env:
+          CITRATE_REQUIRE_CADDY: "1"
+        run: |
+          caddy version | grep -Eq '^v2\.11\.9( |$)'
+          python3 -m unittest deploy/coordinator/test_fl_aop_caddy.py
+
   rust:
     runs-on: ubuntu-latest
     permissions:

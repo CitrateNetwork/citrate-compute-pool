@@ -1,6 +1,7 @@
 """Fail closed when the dedicated FL Caddy example loses origin authentication."""
 
 import json
+import os
 import shutil
 import base64
 import subprocess
@@ -26,6 +27,8 @@ class FlAopCaddyTest(unittest.TestCase):
         caddy = shutil.which("caddy")
         openssl = shutil.which("openssl")
         if not caddy or not openssl:
+            if os.environ.get("CITRATE_REQUIRE_CADDY") == "1":
+                self.fail("hosted AOP check requires Caddy and OpenSSL")
             self.skipTest("Caddy adapter and OpenSSL are needed")
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
