@@ -39,16 +39,9 @@ ignore = [
     "RUSTSEC-2026-0545", # AES entries without MAC check
     "RUSTSEC-2026-0548", # stream reader local-header names
 
-    # curve25519-dalek 4.1.3. EXPIRES 2027-02-28 (added 2026-11-29). The advisory is a scalar
-    # multiplication bug in the AVX-512 IFMA backend, fixed in 5.1.0. After the libp2p 0.57
-    # bump, native builds compile 5.1.0 (ed25519-dalek 3, x25519-dalek 3); 4.1.3 stays in the
-    # lockfile only through snow 0.10's default resolver, which libp2p-noise 0.47 enables only
-    # for wasm32 (`cargo tree -i curve25519-dalek@4.1.3 --target x86_64-unknown-linux-gnu`
-    # prints nothing). Lockfile only, so cargo audit still reports it. Guards:
-    # scripts/ci/check-dalek-avx512.py (build files) and scripts/ci/probe-dalek-backend.py (the
-    # dalek-0620 job in ci.yml: fails if a native build ever compiles 4.1.3 with that backend).
-    # Clears when snow's default resolver moves to curve25519-dalek 5. Tracked in #43.
-    "RUSTSEC-2026-0620", # AVX-512 backend scalar multiplication (4.1.3 lockfile only)
+    # RUSTSEC-2026-0620 closed by snow 0.10.2: the lockfile no longer
+    # contains curve25519-dalek 4.x. The no-vulnerable CI guard prevents
+    # reintroduction; no advisory ignore is retained.
 ]
 
 # NOTE (CCP-06): the two OTHER advisories the 2026-09-02 audit flagged
