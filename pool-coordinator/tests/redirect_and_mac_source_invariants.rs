@@ -69,7 +69,8 @@ fn fail_open_redirect_builders(src: &str) -> Vec<String> {
     bad
 }
 
-const CRATES: [&str; 3] = [
+const CRATES: [&str; 4] = [
+    "pq-tls/src",
     "pool-coordinator/src",
     "training-worker/src",
     "training-coordinator/src",
@@ -88,10 +89,16 @@ fn redirect_safe_clients_fail_closed_when_the_builder_fails() {
         files.len()
     );
     let mut builders = 0usize;
+    let mut outside_pq_tls = Vec::new();
     let mut offenders = Vec::new();
     for f in &files {
         let src = std::fs::read_to_string(f).expect("read source");
-        builders += src.matches("Client::builder()").count();
+        let here = src.matches("Client::builder()").count();
+        builders += here;
+        // SEC6-05c: every reqwest client is built in citrate-pq-tls (one TLS policy).
+        if here > 0 && !f.starts_with(root.join("pq-tls")) {
+            outside_pq_tls.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
+        }
         for b in fail_open_redirect_builders(&src) {
             offenders.push(format!(
                 "{}: {b}",
@@ -99,9 +106,14 @@ fn redirect_safe_clients_fail_closed_when_the_builder_fails() {
             ));
         }
     }
+    // SEC6-05c moved every builder into pq-tls/src (the scan must still see it).
     assert!(
-        builders >= 2,
+        builders >= 1,
         "expected reqwest builders in the workspace, found {builders}"
+    );
+    assert!(
+        outside_pq_tls.is_empty(),
+        "reqwest clients built outside citrate-pq-tls (they skip the PQ TLS policy): {outside_pq_tls:?}"
     );
     assert!(
         offenders.is_empty(),

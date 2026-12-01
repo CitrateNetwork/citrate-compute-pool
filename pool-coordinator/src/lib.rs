@@ -190,8 +190,10 @@ pub async fn handle_event<C: ChainAdapter + ?Sized>(
     // the FWA-BV-CP-01 vulnerability this `Policy::none()` exists to
     // prevent (fail-open). A coordinator that cannot build a
     // redirect-safe client must not dispatch the buyer prompt at all.
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+    // SEC6-05c: the workspace TLS policy (aws-lc-rs, TLS 1.3 only, X25519MLKEM768 first); the
+    // builder never follows a redirect.
+    let http = citrate_pq_tls::builder(citrate_pq_tls::KxPolicy::PreferHybrid)
+        .map_err(|e| CoordinatorError::Internal(format!("could not build the TLS config: {e}")))?
         .build()
         .map_err(|e| {
             CoordinatorError::Internal(format!("could not build redirect-safe HTTP client: {e}"))

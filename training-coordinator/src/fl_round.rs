@@ -19,7 +19,6 @@
 //! coordinator operator's ceremony, never this tool's (Rule 3).
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use citrate_training_worker::fl::belnap::{chunk_input, parse_output};
 use citrate_training_worker::fl::delta::{self, Artifact};
@@ -29,6 +28,7 @@ use citrate_training_worker::fl::{hex0x, hexser, keccak, sha256, tree, Addr, B32
 use citrate_training_worker::wallet::Wallet;
 use serde::{Deserialize, Serialize};
 
+use crate::delta_vault::DeltaStore;
 use crate::job::JobId;
 use crate::state::{JobStatus, State};
 
@@ -324,7 +324,7 @@ pub fn collect(
     state: &State,
     cfg: &RoundConfig,
     ordinal: u64,
-    deltas: &Path,
+    deltas: &DeltaStore,
     start: &Adapter,
 ) -> (Vec<Contribution>, Vec<Exclusion>) {
     let round_id = cfg.round_id(ordinal);
@@ -390,11 +390,11 @@ pub fn collect(
                 continue;
             }
         }
-        let path = deltas.join(format!("{}.fld", hex::encode(r.delta_sha256)));
-        let bytes = match std::fs::read(&path) {
+        // Sealed at rest (SEC6-05): opens only as this round's and this worker's delta.
+        let bytes = match deltas.get(&round_id, &r.worker, &r.delta_sha256) {
             Ok(b) => b,
             Err(e) => {
-                out(format!("artifact {} unavailable: {e}", path.display()));
+                out(e);
                 continue;
             }
         };
@@ -750,21 +750,16 @@ fn parse_list(v: &[String]) -> Result<Vec<B32>, RoundError> {
 /// Build the proofs for `chunk` of a committed bundle. The input is rebuilt
 /// from the delta artifacts and must hash to the bundle's committed leaf, so a
 /// proof is only ever produced for the input the round actually committed.
-pub fn chunk_proof(b: &Bundle, deltas: &Path, chunk: u32) -> Result<ChunkProof, RoundError> {
+pub fn chunk_proof(b: &Bundle, deltas: &DeltaStore, chunk: u32) -> Result<ChunkProof, RoundError> {
     let c = chunk as usize;
     if c >= b.chunks as usize {
         return Err(RoundError::Other(format!("chunk {chunk} >= {}", b.chunks)));
     }
     let mut arts = Vec::with_capacity(b.participants.len());
     for p in &b.participants {
-        let path = deltas.join(format!("{}.fld", hex::encode(p.delta_sha256)));
-        let bytes = std::fs::read(&path)?;
-        if sha256(&bytes) != p.delta_sha256 {
-            return Err(RoundError::Other(format!(
-                "{} does not hash",
-                path.display()
-            )));
-        }
+        let bytes = deltas
+            .get(&b.round_id, &p.worker, &p.delta_sha256)
+            .map_err(RoundError::Other)?;
         arts.push(
             Artifact::decode(&bytes, b.config.max_values)
                 .map_err(|e| RoundError::Other(e.to_string()))?,
