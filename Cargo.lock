@@ -687,6 +687,7 @@ dependencies = [
  "aes",
  "async-trait",
  "axum",
+ "citrate-pq-tls",
  "ctr",
  "ethereum-types",
  "futures-util",
@@ -709,6 +710,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "citrate-pq-tls"
+version = "0.4.0"
+dependencies = [
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -772,6 +785,7 @@ dependencies = [
  "candle-nn",
  "citrate-fed-types",
  "citrate-lora-trainer",
+ "citrate-pq-tls",
  "ctr",
  "ethereum-types",
  "futures",
@@ -801,7 +815,6 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
- "webpki-roots 1.0.12",
  "zeroize",
 ]
 
