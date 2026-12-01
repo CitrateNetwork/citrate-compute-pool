@@ -64,7 +64,10 @@ built in shell variables) is out of scope for this text check. The second
 layer, scripts/ci/probe-dalek-backend.py, builds the crate with the job's real
 toolchain, config and environment and fails if the IFMA backend is in it.
 
-Usage: check-dalek-avx512.py [--lock Cargo.lock] [--root .] [--self-test]
+After snow 0.10.2 removed the 4.x lock row, CI uses --no-vulnerable to fail if any
+pre-5.1.0 row returns. The legacy acceptance checks remain for historical review.
+
+Usage: check-dalek-avx512.py [--lock Cargo.lock] [--root .] [--self-test] [--no-vulnerable]
 """
 import argparse
 import json
@@ -142,6 +145,15 @@ def check_lock(lock: dict, today: date) -> list[str]:
                 f"ignore; move it to 5.1.0 or later"
             )
     return errors
+
+
+def check_no_vulnerable(lock: dict) -> list[str]:
+    """Fail if the lockfile reintroduces a curve25519-dalek version below 5.1.0."""
+    return [
+        f"curve25519-dalek {p['version']} is below 5.1.0 ({ADVISORY})"
+        for p in lock.get("package", [])
+        if p.get("name") == "curve25519-dalek" and vtuple(p["version"]) < FIXED
+    ]
 
 
 def scanned(path: str) -> bool:
@@ -373,6 +385,10 @@ def self_test() -> None:
         ("no rust-toolchain.toml", ["Cargo.lock", ".github/workflows/ci.yml"], 1),
     ]
     bad = []
+    if check_no_vulnerable({"package": [{"name": "curve25519-dalek", "version": "5.1.0"}]}):
+        bad.append("fixed 5.1.0 row should pass no-vulnerable check")
+    if not check_no_vulnerable({"package": [{"name": "curve25519-dalek", "version": "4.1.3"}]}):
+        bad.append("vulnerable 4.1.3 row should fail no-vulnerable check")
     for name, lock, day, want in lock_cases:
         got = len(check_lock(lock, day))
         if got != want:
@@ -402,7 +418,7 @@ def self_test() -> None:
     if bad:
         print("self-test FAILED:", *bad, sep="\n  ")
         sys.exit(1)
-    print(f"self-test: {len(lock_cases) + len(text_cases) + len(scan_cases) + len(tree_cases) + 1} cases pass")
+    print(f"self-test: {len(lock_cases) + len(text_cases) + len(scan_cases) + len(tree_cases) + 3} cases pass")
 
 
 def main() -> None:
@@ -410,12 +426,20 @@ def main() -> None:
     ap.add_argument("--lock", default="Cargo.lock")
     ap.add_argument("--root", default=".")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--no-vulnerable", action="store_true", help="require no pre-5.1.0 dalek row")
     args = ap.parse_args()
     if args.self_test:
         self_test()
         return
     with open(args.lock, "rb") as f:
         lock = tomllib.load(f)
+    if args.no_vulnerable:
+        errors = check_no_vulnerable(lock)
+        if errors:
+            print(f"{ADVISORY} regression check failed:", *errors, sep="\n  ")
+            sys.exit(1)
+        print(f"{ADVISORY}: no vulnerable curve25519-dalek version in Cargo.lock")
+        return
     root = Path(args.root)
     errors = check_lock(lock, date.today()) + check_tree(root, tracked(root))
     if errors:
