@@ -13,14 +13,13 @@
 //!   unexpired lease on `job`;
 //! * `job` is a `lora_delta` job whose payload validates.
 //!
-//! The body is then streamed to a temporary file with a running SHA-256 and a
-//! byte cap (the round's `max_values` bound, or the operator cap if lower). It is
-//! kept, under its content address, only if it hashes to the path and its header
-//! names this round, this worker and this round's start adapter. Anything else
-//! is deleted. Re-uploading bytes already held is a no-op.
+//! The body is then read into memory with a running SHA-256 and a byte cap (the
+//! round's `max_values` bound, or the operator cap if lower). It is kept, under
+//! its content address and SEALED at rest ([`crate::delta_vault`], SEC6-05), only
+//! if it hashes to the path and its header names this round, this worker and this
+//! round's start adapter. No plaintext delta is written to disk. Re-uploading
+//! bytes already held is a no-op.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -37,7 +36,7 @@ use citrate_training_worker::wallet::Wallet;
 use futures::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+use zeroize::Zeroizing;
 
 use crate::api::{Coordinator, ErrorBody};
 use crate::job::JobId;
@@ -47,41 +46,7 @@ use crate::state::JobStatus;
 /// sign-off): 256 MiB.
 pub const DEFAULT_MAX_DELTA_BYTES: u64 = 256 << 20;
 
-/// Where accepted deltas live, and the operator's per-artifact cap.
-#[derive(Debug, Clone)]
-pub struct DeltaStore {
-    dir: PathBuf,
-    max_bytes: u64,
-}
-
-impl DeltaStore {
-    pub fn new(dir: impl Into<PathBuf>, max_bytes: u64) -> std::io::Result<Self> {
-        let dir = dir.into();
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir, max_bytes })
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// `<dir>/<sha256 hex>.fld`.
-    pub fn path_of(&self, sha: &[u8; 32]) -> PathBuf {
-        self.dir.join(format!("{}.fld", hex::encode(sha)))
-    }
-
-    /// A fresh temporary path for one upload of `sha`: unique within this process (a counter)
-    /// and across processes sharing the directory (the process id).
-    fn partial_path(&self, sha: &[u8; 32]) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.dir.join(format!(
-            ".{}.{}.{n}.partial",
-            hex::encode(sha),
-            std::process::id()
-        ))
-    }
-}
+pub use crate::delta_vault::DeltaStore;
 
 #[derive(Deserialize)]
 pub struct UploadQuery {
@@ -172,27 +137,14 @@ async fn upload(
         .unwrap_or(u64::MAX);
     let cap = round_cap.min(store.max_bytes);
 
-    let dest = store.path_of(&sha);
-    if dest.is_file() {
+    if store.contains(&payload.round_id, &who.to_fixed_bytes(), &sha) {
         return Ok(StatusCode::OK);
     }
 
-    // Stream to a temp file beside the destination, hashing and counting. The name is unique
-    // per request: two uploads of one address in flight at once must never share a file, or a
-    // slow one could write its tail into the artifact the other already stored.
-    let tmp = store.partial_path(&sha);
-    let result = stream_to(&tmp, body, cap).await;
-    let (got, len) = match result {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
-    };
-    let reject = |code: StatusCode, msg: String| {
-        let _ = std::fs::remove_file(&tmp);
-        Err(err(code, msg))
-    };
+    // Read into memory, hashing and counting under the cap: no plaintext delta touches the disk
+    // (SEC6-05). Two uploads of one address in flight each hold their own buffer.
+    let (bytes, got, len) = read_capped(body, cap).await?;
+    let reject = |code: StatusCode, msg: String| Err(err(code, msg));
     if got != sha {
         return reject(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -205,11 +157,7 @@ async fn upload(
             "not a delta artifact".into(),
         );
     }
-    // Header binding: read the artifact back (bounded by the cap above).
-    let bytes = match tokio::fs::read(&tmp).await {
-        Ok(b) => b,
-        Err(e) => return reject(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
+    // Header binding (the bytes are bounded by the cap above).
     let art = match Artifact::decode(&bytes, cfg.max_values) {
         Ok(a) => a,
         Err(e) => return reject(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
@@ -225,20 +173,25 @@ async fn upload(
             "the artifact is not this worker's delta for this round".into(),
         );
     }
-    if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
-        return reject(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    if let Ok(d) = tokio::fs::File::open(&store.dir).await {
-        let _ = d.sync_all().await;
+    drop(art);
+    let worker = who.to_fixed_bytes();
+    let round = payload.round_id;
+    let st = store.clone();
+    let stored = tokio::task::spawn_blocking(move || st.put(&round, &worker, &sha, &bytes))
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Err(e) = stored {
+        return reject(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     tracing::info!(job = %job, worker = ?who, bytes = len, sha = %hex::encode(sha), "fl delta stored");
     Ok(StatusCode::CREATED)
 }
 
-async fn stream_to(tmp: &Path, body: Body, cap: u64) -> Result<([u8; 32], u64), ApiError> {
-    let mut f = tokio::fs::File::create(tmp)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+async fn read_capped(
+    body: Body,
+    cap: u64,
+) -> Result<(Zeroizing<Vec<u8>>, [u8; 32], u64), ApiError> {
+    let mut buf = Zeroizing::new(Vec::new());
     let mut h = Sha256::new();
     let mut len = 0u64;
     let mut stream = body.into_data_stream();
@@ -252,14 +205,9 @@ async fn stream_to(tmp: &Path, body: Body, cap: u64) -> Result<([u8; 32], u64), 
             ));
         }
         h.update(&chunk);
-        f.write_all(&chunk)
-            .await
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        buf.extend_from_slice(&chunk);
     }
-    f.sync_all()
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut out = [0u8; 32];
     out.copy_from_slice(&h.finalize());
-    Ok((out, len))
+    Ok((buf, out, len))
 }

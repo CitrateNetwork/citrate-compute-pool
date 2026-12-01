@@ -130,9 +130,12 @@ impl HttpChainAdapter {
         // default client follows redirects, re-POSTing the signed
         // JSON-RPC body on a 3xx to an off-gate `Location:`. A daemon
         // that cannot build a redirect-safe client must not run.
-        let http = reqwest::Client::builder()
+        // SEC6-05c: the workspace TLS policy (aws-lc-rs, TLS 1.3 only, X25519MLKEM768 first; a
+        // public chain read, so a classical-only RPC still works through X25519). The builder
+        // never follows a redirect.
+        let http = citrate_pq_tls::builder(citrate_pq_tls::KxPolicy::PreferHybrid)
+            .expect("failed to build the post-quantum TLS config")
             .timeout(HTTP_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build redirect-safe JSON-RPC HTTP client");
         Self {

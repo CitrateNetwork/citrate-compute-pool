@@ -3,12 +3,13 @@
 # the Citrate monorepo on 2026-05-18. No chain crate deps — uses
 # JSON-RPC over HTTP to talk to the chain at runtime.
 members = [
+    "pq-tls",
     "pool-coordinator",
     "training-coordinator",
     "training-worker",
     "lora-trainer",
 ]
-default-members = ["pool-coordinator", "training-coordinator", "training-worker", "lora-trainer"]
+default-members = ["pq-tls", "pool-coordinator", "training-coordinator", "training-worker", "lora-trainer"]
 resolver = "2"
 
 [workspace.package]

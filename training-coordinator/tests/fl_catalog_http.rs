@@ -9,8 +9,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use citrate_training_coordinator::api::{lease_digest, router, Coordinator};
 use citrate_training_coordinator::fl_catalog::{
-    catalog_router, recover_envelope, round_dir, Catalog, OperatorSigner, RoundKind, RoundMeta,
-    ADAPTER_SHA_HEADER, RECORD_DIGEST_HEADER,
+    adapter_fetch_digest, catalog_router, recover_envelope, round_dir, Catalog, OperatorSigner,
+    RoundKind, RoundMeta, ADAPTER_SHA_HEADER, FETCH_SIG_HEADER, FETCH_TS_HEADER, FETCH_WINDOW_SECS,
+    RECORD_DIGEST_HEADER,
 };
 use citrate_training_coordinator::fl_round::{
     recompute_roots, Bundle, BundleParticipant, Exclusion, BUNDLE_VERSION,
@@ -138,6 +139,11 @@ impl Env {
 /// A coordinator whose state holds two rounds (three jobs each) and a ladder
 /// job, written to disk first so `edit` can shape it before boot.
 fn env(name: &str, edit: impl FnOnce(&mut State)) -> Env {
+    env_kind(name, RoundKind::Cooperative, edit)
+}
+
+/// [`env`] with round A of `kind` (a group round carries a group hash).
+fn env_kind(name: &str, kind: RoundKind, edit: impl FnOnce(&mut State)) -> Env {
     let dir = tmpdir(name);
     let (cfg, other) = (config(0x22), config(0x23));
     let mut s = State::default();
@@ -162,7 +168,14 @@ fn env(name: &str, edit: impl FnOnce(&mut State)) -> Env {
     let coord = Arc::new(Coordinator::open_with(store, policy).expect("coordinator"));
     let catalog = Arc::new(
         Catalog::build(
-            &[meta(&cfg, "Round A"), meta(&other, "Round B")],
+            &[
+                RoundMeta {
+                    kind,
+                    group_hash: (kind == RoundKind::Group).then(|| hex0x(&[0x9a; 32])),
+                    ..meta(&cfg, "Round A")
+                },
+                meta(&other, "Round B"),
+            ],
             &coord.snapshot(),
         )
         .expect("catalogue"),
@@ -832,4 +845,105 @@ async fn detail_is_signed_with_its_chain_id() {
     let mut t = v.clone();
     t["chainId"] = serde_json::json!(1);
     assert_ne!(recover_envelope(&t), Ok(operator().address()));
+}
+
+// SEC6-02 (lead decision 2026-11-30): a group round's merged adapter is downloadable only by that
+// group's roster. The fetch carries a fresh timestamp and a signature, by a roster device key,
+// over adapter_fetch_digest(round, timestamp). Open and cooperative rounds stay public.
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn signed_get(uri: &str, round: &[u8; 32], who: &Wallet, ts: u64) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header(FETCH_TS_HEADER, ts.to_string())
+        .header(FETCH_SIG_HEADER, sig(who, &adapter_fetch_digest(round, ts)))
+        .body(Body::empty())
+        .expect("request")
+}
+
+#[tokio::test]
+async fn a_group_rounds_adapter_goes_only_to_a_roster_signed_fetch() {
+    let e = env_kind("group", RoundKind::Group, |_| {});
+    let adapter: Vec<u8> = (0..1024u32).flat_map(|i| i.to_le_bytes()).collect();
+    let b = publish(&e, &e.cfg, &adapter);
+    let uri = format!("/v1/rounds/{}/adapter", e.id());
+    let round = e.cfg.round_id(ORDINAL);
+
+    // Unsigned: refused, no bytes.
+    let r = e.app().oneshot(get(&uri)).await.expect("adapter");
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    // A key off the roster: refused.
+    let r = e
+        .app()
+        .oneshot(signed_get(&uri, &round, &wallet(9), unix_now()))
+        .await
+        .expect("adapter");
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // A roster member, but a stale or a future timestamp: refused.
+    for ts in [
+        unix_now() - FETCH_WINDOW_SECS - 5,
+        unix_now() + FETCH_WINDOW_SECS + 5,
+    ] {
+        let r = e
+            .app()
+            .oneshot(signed_get(&uri, &round, &wallet(2), ts))
+            .await
+            .expect("adapter");
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "ts {ts}");
+    }
+    // A signature over another round does not open this one.
+    let other = e.other.round_id(ORDINAL);
+    let ts = unix_now();
+    let wrong = Request::builder()
+        .uri(&uri)
+        .header(FETCH_TS_HEADER, ts.to_string())
+        .header(
+            FETCH_SIG_HEADER,
+            sig(&wallet(2), &adapter_fetch_digest(&other, ts)),
+        )
+        .body(Body::empty())
+        .expect("request");
+    assert_eq!(
+        e.app().oneshot(wrong).await.expect("adapter").status(),
+        StatusCode::FORBIDDEN
+    );
+    // A roster member with a fresh signature gets the verified adapter.
+    let r = e
+        .app()
+        .oneshot(signed_get(&uri, &round, &wallet(2), unix_now()))
+        .await
+        .expect("adapter");
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(sha256(&body_bytes(r).await), b.adapter_sha256);
+}
+
+#[tokio::test]
+async fn open_and_cooperative_round_adapters_stay_public() {
+    let e = env_kind("open", RoundKind::Open, |_| {});
+    let adapter: Vec<u8> = (0..1024u32).flat_map(|i| i.to_le_bytes()).collect();
+    publish(&e, &e.cfg, &adapter);
+    let r = e
+        .app()
+        .oneshot(get(&format!("/v1/rounds/{}/adapter", e.id())))
+        .await
+        .expect("adapter");
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[test]
+fn the_fetch_digest_is_pinned() {
+    let round = [0x5a; 32];
+    let mut pre = b"citrate-fl-adapter-fetch/1".to_vec();
+    pre.extend_from_slice(&round);
+    pre.extend_from_slice(&1_800_000_000u64.to_be_bytes());
+    assert_eq!(
+        adapter_fetch_digest(&round, 1_800_000_000),
+        citrate_training_worker::fl::keccak(&[&pre])
+    );
 }

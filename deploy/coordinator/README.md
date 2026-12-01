@@ -262,7 +262,8 @@ rounds directory:
 ```sh
 citrate-fl-round aggregate --config round.json --ordinal N \
   --state /var/lib/citrate-coordinator/state.json \
-  --deltas "$CITRATE_COORDINATOR_FL_DELTA_DIR" --start start.gguf --rpc http://127.0.0.1:8545 \
+  --deltas "$CITRATE_COORDINATOR_FL_DELTA_DIR" --delta-key "$CITRATE_COORDINATOR_FL_DELTA_KEY_FILE" \
+  --start start.gguf --rpc http://127.0.0.1:8545 \
   --out "$CITRATE_COORDINATOR_FL_DELTA_DIR/rounds/<round id hex, no 0x>"
 ```
 

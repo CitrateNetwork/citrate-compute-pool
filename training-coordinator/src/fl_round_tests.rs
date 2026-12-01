@@ -143,7 +143,7 @@ fn kv() -> Vec<(String, Value)> {
     ]
 }
 
-fn adapter(dir: &Path, name: &str, a: &[f32], b: &[f32]) -> (std::path::PathBuf, Adapter) {
+fn adapter(dir: &std::path::Path, name: &str, a: &[f32], b: &[f32]) -> (std::path::PathBuf, Adapter) {
     let p = dir.join(name);
     let bytes = encode_f32(
         &kv(),
@@ -175,7 +175,7 @@ struct World {
     cfg: RoundConfig,
     start: Adapter,
     state: State,
-    deltas: std::path::PathBuf,
+    deltas: crate::delta_vault::DeltaStore,
     wallets: Vec<Wallet>,
 }
 
@@ -191,8 +191,12 @@ fn world(tag: &str, steps: &[Option<f32>]) -> World {
     let dir = std::env::temp_dir().join(format!("fl-round-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("dir");
-    let deltas = dir.join("deltas");
-    std::fs::create_dir_all(&deltas).expect("deltas");
+    let deltas = crate::delta_vault::DeltaStore::new(
+        dir.join("deltas"),
+        u64::MAX,
+        crate::delta_vault::DeltaKey::from_bytes(&[0x5e; 32]).expect("test key"),
+    )
+    .expect("deltas");
     let (start_path, start) = adapter(&dir, "start.gguf", &A0, &[0.0; 6]);
     let wallets: Vec<Wallet> = (0..steps.len() as u64).map(wallet).collect();
     let mut roster: Vec<Addr> = wallets.iter().map(|w| w.address().to_fixed_bytes()).collect();
@@ -237,7 +241,7 @@ fn world(tag: &str, steps: &[Option<f32>]) -> World {
         };
         let bytes = art.encode();
         let sha = sha256(&bytes);
-        std::fs::write(deltas.join(format!("{}.fld", hex::encode(sha))), &bytes).expect("art");
+        deltas.put(&cfg.round_id(0), &me, &sha, &bytes).expect("art");
         let mut r = LoraDeltaResult {
             task: TASK_LORA_DELTA.into(),
             round_id: cfg.round_id(0),
@@ -348,7 +352,7 @@ fn forged_tampered_and_foreign_contributions_are_excluded_with_reasons() {
             w.state.jobs[&ids[2]].result.as_deref().expect("result"),
         )
         .expect("parse");
-        let p = w.deltas.join(format!("{}.fld", hex::encode(r.delta_sha256)));
+        let p = w.deltas.path_of(&r.round_id, &r.worker, &r.delta_sha256);
         let mut bytes = std::fs::read(&p).expect("read");
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
@@ -360,7 +364,9 @@ fn forged_tampered_and_foreign_contributions_are_excluded_with_reasons() {
     let reasons: Vec<&str> = e.iter().map(|x| x.reason.as_str()).collect();
     assert!(reasons.iter().any(|r| r.contains("does not recover")));
     assert!(reasons.iter().any(|r| r.contains("other than its submitter")));
-    assert!(reasons.iter().any(|r| r.contains("does not hash")));
+    assert!(reasons
+        .iter()
+        .any(|r| r.contains("does not open for this round and worker")));
     let _ = std::fs::remove_dir_all(&w.dir);
     let _ = &w.wallets;
 }

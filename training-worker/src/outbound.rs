@@ -170,12 +170,7 @@ pub fn member_data_client(timeout: std::time::Duration) -> reqwest::Client {
 
 /// A redirect-safe, timeout-bounded client over `tls` (a config from [`crate::tls`]).
 pub fn client_with_tls(timeout: std::time::Duration, tls: rustls::ClientConfig) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .use_preconfigured_tls(tls)
-        .build()
-        .expect("failed to build redirect-safe outbound HTTP client")
+    citrate_pq_tls::client_with_tls(timeout, tls)
 }
 
 #[cfg(test)]
