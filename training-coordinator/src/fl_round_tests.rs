@@ -571,7 +571,7 @@ fn quick_retry(attempts: u32) -> RateLimitRetry {
 #[tokio::test]
 async fn a_rate_limited_eth_call_is_retried_until_the_node_answers() {
     let (url, calls) = limited_node(3, vec![7, 8, 9]).await;
-    let b = RpcBelnap::new(url, [0x11; 20]).expect("rpc").with_retry(quick_retry(5));
+    let b = RpcBelnap::new(url, [0x11; 20]).expect("rpc").checked_for_tests().with_retry(quick_retry(5));
     assert_eq!(b.aggregate(&[1, 2, 3]).await.expect("aggregate"), vec![7, 8, 9]);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
 }
@@ -579,7 +579,7 @@ async fn a_rate_limited_eth_call_is_retried_until_the_node_answers() {
 #[tokio::test]
 async fn a_node_that_keeps_rate_limiting_fails_the_round_after_the_last_try() {
     let (url, calls) = limited_node(usize::MAX, vec![1]).await;
-    let b = RpcBelnap::new(url, [0x11; 20]).expect("rpc").with_retry(quick_retry(3));
+    let b = RpcBelnap::new(url, [0x11; 20]).expect("rpc").checked_for_tests().with_retry(quick_retry(3));
     match b.aggregate(&[1]).await {
         Err(RoundError::Node(m)) => assert!(m.contains("still rate limiting after 3 tries"), "{m}"),
         other => panic!("expected a node error, got {other:?}"),
@@ -646,4 +646,87 @@ async fn the_own_node_must_be_on_the_rounds_chain_with_its_ledger() {
         Err(RoundError::Node(m)) => assert!(m.contains("no code"), "{m}"),
         r => panic!("a node without the round's ledger must be refused: {r:?}"),
     }
+}
+
+/// SEC6-01 (R4 note on #66): no row leaves the coordinator before `check_node` has passed on this
+/// backend: `aggregate` refuses, and makes no request, until then.
+#[tokio::test]
+async fn rows_are_never_sent_before_the_node_is_checked() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let ret = encode_bytes_call("belnapAggregate(bytes)", &[4, 5, 6])[4..].to_vec();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| {
+            let ret = ret.clone();
+            let seen = seen.clone();
+            async move {
+                let result = match req["method"].as_str() {
+                    Some("eth_chainId") => "0x9d0c".to_string(),
+                    Some("eth_getCode") => "0x6080".to_string(),
+                    _ => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        hex0x(&ret)
+                    }
+                };
+                axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let b = RpcBelnap::new(format!("http://{addr}/"), [0x11; 20]).expect("rpc");
+    match b.aggregate(&[1, 2, 3]).await {
+        Err(RoundError::Node(m)) => assert!(m.contains("not been checked"), "{m}"),
+        r => panic!("rows sent before the node was checked: {r:?}"),
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no eth_call before the check");
+    b.check_node(40204).await.expect("check");
+    assert_eq!(b.aggregate(&[1, 2, 3]).await.expect("aggregate"), vec![4, 5, 6]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// A failed recheck must revoke an earlier successful check before any new row is sent.
+#[tokio::test]
+async fn failed_node_recheck_blocks_rows_after_a_prior_success() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let wrong_chain = std::sync::Arc::new(AtomicBool::new(false));
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let switch = wrong_chain.clone();
+    let seen = calls.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::post(move |axum::Json(req): axum::Json<serde_json::Value>| {
+            let switch = switch.clone();
+            let seen = seen.clone();
+            async move {
+                let result = match req["method"].as_str() {
+                    Some("eth_chainId") if switch.load(Ordering::SeqCst) => "0x1".to_string(),
+                    Some("eth_chainId") => "0x9d0c".to_string(),
+                    Some("eth_getCode") => "0x6080".to_string(),
+                    _ => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        "0x".to_string()
+                    }
+                };
+                axum::Json(serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let b = RpcBelnap::new(format!("http://{addr}/"), [0x11; 20]).expect("rpc");
+    b.check_node(40204).await.expect("first check");
+    wrong_chain.store(true, Ordering::SeqCst);
+    assert!(b.check_node(40204).await.is_err(), "recheck must reject the wrong chain");
+    let result = b.aggregate(&[1, 2, 3]).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "failed recheck must send no eth_call");
+    assert!(matches!(result, Err(RoundError::Node(_))));
 }

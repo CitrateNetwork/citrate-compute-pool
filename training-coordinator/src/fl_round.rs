@@ -67,6 +67,8 @@ pub struct RpcBelnap {
     ledger: Addr,
     http: reqwest::Client,
     retry: RateLimitRetry,
+    /// Set once [`RpcBelnap::check_node`] passed: no row is sent before (SEC6-01).
+    checked: std::sync::atomic::AtomicBool,
 }
 
 /// How [`RpcBelnap`] waits when the node asks it to slow down. A round at Gemma 4 E4B scale makes
@@ -136,7 +138,16 @@ impl RpcBelnap {
                 std::time::Duration::from_secs(60),
             ),
             retry: RateLimitRetry::default(),
+            checked: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Tests of the rate-limit path, whose fake node answers only `eth_call`.
+    #[cfg(test)]
+    pub(crate) fn checked_for_tests(self) -> Self {
+        self.checked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
     }
 
     /// Replace the rate-limit retry policy.
@@ -170,6 +181,9 @@ impl RpcBelnap {
     /// Before any row is sent: the node is on the round's chain and has the round's ledger
     /// deployed, so the precompile it runs is the one a challenge on that chain replays.
     pub async fn check_node(&self, chain_id: u64) -> Result<(), RoundError> {
+        // A failed recheck must revoke any earlier successful check before another row can leave.
+        self.checked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let got = self.call("eth_chainId", serde_json::json!([])).await?;
         let got = u64::from_str_radix(got.trim_start_matches("0x"), 16)
             .map_err(|_| RoundError::Node(format!("eth_chainId returned {got:?}")))?;
@@ -190,6 +204,8 @@ impl RpcBelnap {
                 hex0x(&self.ledger)
             )));
         }
+        self.checked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
@@ -246,6 +262,12 @@ pub fn decode_bytes_return(ret: &[u8]) -> Result<Vec<u8>, String> {
 #[async_trait::async_trait]
 impl BelnapBackend for RpcBelnap {
     async fn aggregate(&self, input: &[u8]) -> Result<Vec<u8>, RoundError> {
+        if !self.checked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(RoundError::Node(
+                "the node has not been checked (chain and ledger) yet; no row is sent before that"
+                    .into(),
+            ));
+        }
         let data = encode_bytes_call("belnapAggregate(bytes)", input);
         let body = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "eth_call",
