@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-r"""Keep the RUSTSEC-2026-0620 audit ignore honest (curve25519-dalek < 5.1.0).
+r"""Guard against RUSTSEC-2026-0620 (curve25519-dalek < 5.1.0).
 
 The advisory is a scalar multiplication bug in curve25519-dalek's AVX-512
-(IFMA) backend, fixed in 5.1.0. The audit step ignores it, and this check
-fails CI when the reason for that ignore stops being true:
+(IFMA) backend, fixed in 5.1.0. CI now uses --no-vulnerable to reject any
+pre-5.1.0 lock row, with no audit ignore. The historical acceptance mode
+below checked whether a former 4.x lock row could compile the backend:
 
 1. lockfile: a curve25519-dalek row below 5.1.0 that is not on the 4.x line
    (5.0.x selects the AVX-512 backend from target features, not only from a
