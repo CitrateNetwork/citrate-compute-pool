@@ -181,6 +181,9 @@ impl RpcBelnap {
     /// Before any row is sent: the node is on the round's chain and has the round's ledger
     /// deployed, so the precompile it runs is the one a challenge on that chain replays.
     pub async fn check_node(&self, chain_id: u64) -> Result<(), RoundError> {
+        // A failed recheck must revoke any earlier successful check before another row can leave.
+        self.checked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let got = self.call("eth_chainId", serde_json::json!([])).await?;
         let got = u64::from_str_radix(got.trim_start_matches("0x"), 16)
             .map_err(|_| RoundError::Node(format!("eth_chainId returned {got:?}")))?;
