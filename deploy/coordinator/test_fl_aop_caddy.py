@@ -2,7 +2,7 @@
 
 import json
 import shutil
-import ssl
+import base64
 import subprocess
 import tempfile
 import unittest
@@ -10,7 +10,7 @@ from pathlib import Path
 
 
 SOURCE = Path(__file__).with_name("Caddyfile.fl-aop")
-CA_PATH = "/etc/caddy/cloudflare-origin-pull-ca.pem"
+CA_PATH = "/etc/caddy/origin/fl.citrate.ai.client-ca.pem"
 
 
 class FlAopCaddyTest(unittest.TestCase):
@@ -20,22 +20,36 @@ class FlAopCaddyTest(unittest.TestCase):
         self.assertNotIn("coordinator.citrate.ai {", source)
         self.assertNotIn("header_up -X-Citrate-Verified-Proxy", source)
         self.assertIn("trusted_ca_cert_file " + CA_PATH, source)
+        self.assertNotIn("cloudflare-origin-pull-ca.pem", source)
 
     def test_adapted_route_requires_client_auth_before_proxy_marker(self):
         caddy = shutil.which("caddy")
-        ca = ssl.get_default_verify_paths().cafile
-        if not caddy or not ca:
-            self.skipTest("Caddy adapter and local public CA bundle are needed")
-        source = SOURCE.read_text().replace(CA_PATH, ca)
+        openssl = shutil.which("openssl")
+        if not caddy or not openssl:
+            self.skipTest("Caddy adapter and OpenSSL are needed")
         with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "Caddyfile"
-            path.write_text(source)
+            root = Path(d)
+            zone_ca = root / "zone-client-ca.pem"
+            wrong_zone_ca = root / "wrong-zone-client-ca.pem"
+            for name, cert in (("fl.citrate.ai", zone_ca), ("other.example", wrong_zone_ca)):
+                key = root / (name + ".key")
+                make = subprocess.run(
+                    [openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                     "-nodes", "-days", "1", "-subj", "/CN=" + name,
+                     "-keyout", str(key), "-out", str(cert)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(make.returncode, 0, make.stderr)
+            path = root / "Caddyfile"
+            path.write_text(SOURCE.read_text().replace(CA_PATH, str(zone_ca)))
             run = subprocess.run(
                 [caddy, "adapt", "--config", str(path), "--adapter", "caddyfile"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
+            zone_der = subprocess.check_output([openssl, "x509", "-in", str(zone_ca), "-outform", "DER"])
+            wrong_zone_der = subprocess.check_output([openssl, "x509", "-in", str(wrong_zone_ca), "-outform", "DER"])
         self.assertEqual(run.returncode, 0, run.stderr)
         data = json.loads(run.stdout)
         servers = data["apps"]["http"]["servers"].values()
@@ -57,7 +71,9 @@ class FlAopCaddyTest(unittest.TestCase):
         self.assertEqual(policy["curves"], ["x25519mlkem768"])
         auth = policy["client_authentication"]
         self.assertEqual(auth["mode"], "require_and_verify")
-        self.assertTrue(auth["ca"]["trusted_ca_certs"])
+        trusted = auth["ca"]["trusted_ca_certs"]
+        self.assertEqual(trusted, [base64.b64encode(zone_der).decode()])
+        self.assertNotIn(base64.b64encode(wrong_zone_der).decode(), trusted)
         proxy = route["handle"][0]["routes"][0]["handle"][0]
         self.assertEqual(proxy["handler"], "reverse_proxy")
         self.assertEqual(proxy["upstreams"], [{"dial": "127.0.0.1:8088"}])

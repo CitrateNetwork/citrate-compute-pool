@@ -142,25 +142,34 @@ fl.citrate.ai {
 }
 ```
 
-**After the owner enables Cloudflare Authenticated Origin Pulls for `fl.citrate.ai`:**
+**After the owner provisions a custom, Citrate-specific Authenticated Origin
+Pulls client certificate for `fl.citrate.ai` in the `citrate.ai` zone:**
 replace only this dedicated site's block with the reviewed
-[`Caddyfile.fl-aop`](Caddyfile.fl-aop). It adds `client_auth` against the
-Cloudflare origin-pull CA and sets `X-Citrate-Verified-Proxy: cloudflare-aop`
+[`Caddyfile.fl-aop`](Caddyfile.fl-aop). The custom client certificate must be
+signed by a dedicated CA for this host and enabled only for this hostname;
+place **only that CA's public certificate** at
+`/etc/caddy/origin/fl.citrate.ai.client-ca.pem`. Keep the CA private key and
+Cloudflare client private key out of the repo and host Caddy configuration.
+Do not use Cloudflare's shared/global Origin Pull CA here: it can authenticate
+Cloudflare traffic for other zones, while the coordinator treats the marker
+as Citrate-zone proof. The block adds `client_auth` against that dedicated CA
+and sets `X-Citrate-Verified-Proxy: cloudflare-aop`
 for the loopback coordinator only after the client certificate verifies. The
 older [`Caddyfile.fragment`](Caddyfile.fragment) is for
 `coordinator.citrate.ai` on the gateway host; do not paste it into this host or
 change that gateway as part of this step. Do not leave both a `header_up` set
 line and a `header_up -X-Citrate-Verified-Proxy` delete line on the FL site.
-Before reload, install the authentic Cloudflare origin-pull CA at the path in
-the reviewed block, confirm its ownership and contents through the operator
-procedure, and run `caddy validate --config /etc/caddy/Caddyfile`. After
-reload, verify a proxied request succeeds and a direct-origin TLS connection
-without Cloudflare's client certificate fails. The TLS-group checks below
+Before reload, verify the installed public CA matches the certificate
+provisioned for this hostname, verify its restricted ownership, and run
+`caddy validate --config /etc/caddy/Caddyfile`. After reload, verify a proxied
+request succeeds, a direct-origin TLS connection without a client certificate
+fails, and a client certificate from another zone's CA also fails. The TLS-group checks below
 remain separate. Keep the coordinator unit disabled until its first-start
 approval; this TLS change does not open a round or payouts. The source-shape
 regression can be run with `python3 -m unittest
-deploy/coordinator/test_fl_aop_caddy.py` on a host with Caddy and a public CA
-bundle; it adapts a temporary copy and never contacts the origin.
+deploy/coordinator/test_fl_aop_caddy.py` on a host with Caddy and OpenSSL;
+it adapts a temporary copy with generated test certificates and never contacts
+the origin. It does not replace the live negative handshake checks.
 
 **Post-quantum TLS (SEC6-05, lead decision 2026-11-30).** Two hops, both hybrid-only:
 
