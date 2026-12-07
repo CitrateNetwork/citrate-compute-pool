@@ -53,8 +53,8 @@ fn the_tripwire_catches_each_unwrapped_intermediate() {
     let cases = [
         (
             "training-worker/src/wallet.rs",
-            "let mut derived = Zeroizing::new([0u8; 32]);",
-            "let mut derived = [0u8; 32];",
+            "let mut derived = Zeroizing::new(vec![0u8; 2 * enc_len]);",
+            "let mut derived = vec![0u8; 2 * enc_len];",
         ),
         (
             "pool-coordinator/src/wallet.rs",

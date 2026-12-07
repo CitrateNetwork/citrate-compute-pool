@@ -80,6 +80,21 @@ pub const MIN_PBKDF2_ITERS: u32 = 10_000;
 /// but emits a soft warning so operators know to re-mint at rotation.
 const MIN_MODERN_PBKDF2_ITERS: u32 = 600_000;
 
+/// Set to `1` to refuse a keystore whose key is wrapped with AES-128 (owner PQ standard: 256-bit
+/// symmetric at rest). Off by default until every operator keystore is re-sealed with AES-256.
+pub const ENV_REQUIRE_AES256: &str = "CITRATE_KEYSTORE_REQUIRE_AES256";
+
+/// The key-wrap cipher of a v3 keystore and the matching layout of the derived key: AES-128-CTR
+/// (the Web3 default; `dklen` 32 = 16 encryption + 16 MAC bytes) or AES-256-CTR (`dklen` 64 = 32
+/// encryption + 32 MAC bytes). Anything else is refused.
+fn keystore_cipher(name: &str) -> Result<usize, WalletError> {
+    match name {
+        "aes-128-ctr" => Ok(16),
+        "aes-256-ctr" => Ok(32),
+        other => Err(WalletError::UnsupportedCipher(other.to_string())),
+    }
+}
+
 /// Read a secret from the environment and remove it (PBA-L4-010).
 ///
 /// The value is held in `Zeroizing` so this copy is wiped on drop, and the
@@ -135,13 +150,13 @@ pub enum WalletError {
     KeystoreParse(String),
     #[error("unsupported keystore version: {0} (only v3 is supported)")]
     UnsupportedKeystoreVersion(u32),
-    #[error("unsupported cipher: {0} (only aes-128-ctr is supported)")]
+    #[error("unsupported cipher: {0} (aes-256-ctr, or aes-128-ctr unless CITRATE_KEYSTORE_REQUIRE_AES256=1)")]
     UnsupportedCipher(String),
     #[error("unsupported kdf: {0} (only pbkdf2 is supported)")]
     UnsupportedKdf(String),
     #[error("unsupported kdf prf: {0} (only hmac-sha256 is supported)")]
     UnsupportedKdfPrf(String),
-    #[error("unsupported kdf dklen: {0} (only 32 is supported)")]
+    #[error("unsupported kdf dklen: {0} (32 for aes-128-ctr, 64 for aes-256-ctr)")]
     UnsupportedKdfDklen(u32),
     #[error("invalid passphrase")]
     InvalidPassphrase,
@@ -158,6 +173,9 @@ pub struct Wallet {
     /// PBKDF2 iteration count of the keystore this was loaded from, when it
     /// is below the modern floor. Reported by [`Wallet::log_load_warnings`].
     below_modern_kdf: Option<u32>,
+    /// The keystore this was loaded from wraps the key with AES-128 (warned, see
+    /// [`ENV_REQUIRE_AES256`]).
+    legacy_aes128: bool,
 }
 
 impl std::fmt::Debug for Wallet {
@@ -245,8 +263,15 @@ impl Wallet {
         }
 
         let crypto = &file.crypto;
-        if crypto.cipher != "aes-128-ctr" {
-            return Err(WalletError::UnsupportedCipher(crypto.cipher.clone()));
+        // L9 (owner PQ standard, 256-bit symmetric at rest): AES-256-CTR keystores load; AES-128
+        // ones still load (Web3 default, backward compat) unless ENV_REQUIRE_AES256=1, and warn.
+        let enc_len = keystore_cipher(&crypto.cipher)?;
+        let legacy_aes128 = enc_len == 16;
+        if legacy_aes128 && std::env::var(ENV_REQUIRE_AES256).as_deref() == Ok("1") {
+            return Err(WalletError::UnsupportedCipher(format!(
+                "{} (refused: {ENV_REQUIRE_AES256}=1)",
+                crypto.cipher
+            )));
         }
         if crypto.kdf != "pbkdf2" {
             return Err(WalletError::UnsupportedKdf(crypto.kdf.clone()));
@@ -254,7 +279,7 @@ impl Wallet {
         if crypto.kdfparams.prf != "hmac-sha256" {
             return Err(WalletError::UnsupportedKdfPrf(crypto.kdfparams.prf.clone()));
         }
-        if crypto.kdfparams.dklen != 32 {
+        if crypto.kdfparams.dklen as usize != 2 * enc_len {
             return Err(WalletError::UnsupportedKdfDklen(crypto.kdfparams.dklen));
         }
 
@@ -282,7 +307,7 @@ impl Wallet {
         // trip below are all secp256k1 key material; wrap each in `Zeroizing` so
         // the copies are wiped on drop rather than left in freed heap/stack for a
         // core dump / `/proc/<pid>/mem` reader to recover.
-        let mut derived = Zeroizing::new([0u8; 32]);
+        let mut derived = Zeroizing::new(vec![0u8; 2 * enc_len]);
         pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
             passphrase.as_bytes(),
             &salt,
@@ -296,7 +321,7 @@ impl Wallet {
         // a byte-position timing oracle cannot speed up offline
         // passphrase guessing against a captured keystore.
         let mut hasher = Keccak256::new();
-        hasher.update(&derived[16..32]);
+        hasher.update(&derived[enc_len..2 * enc_len]);
         hasher.update(&ciphertext);
         let mac_actual = hasher.finalize();
         use subtle::ConstantTimeEq;
@@ -309,12 +334,18 @@ impl Wallet {
             return Err(WalletError::InvalidPassphrase);
         }
 
-        // 3. AES-128-CTR decrypt. Key = dkey[0..16].
+        // 3. AES-CTR decrypt. Key = dkey[0..16] (AES-128) or dkey[0..32] (AES-256).
         use aes::cipher::{KeyIvInit, StreamCipher};
         type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
+        type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
         let mut plaintext = Zeroizing::new(ciphertext.clone());
-        let mut cipher = Aes128Ctr::new((&derived[0..16]).into(), iv.as_slice().into());
-        cipher.apply_keystream(&mut plaintext[..]);
+        if legacy_aes128 {
+            Aes128Ctr::new((&derived[0..16]).into(), iv.as_slice().into())
+                .apply_keystream(&mut plaintext[..]);
+        } else {
+            Aes256Ctr::new((&derived[0..32]).into(), iv.as_slice().into())
+                .apply_keystream(&mut plaintext[..]);
+        }
 
         if plaintext.len() != 32 {
             return Err(WalletError::KeystoreParse(format!(
@@ -327,6 +358,7 @@ impl Wallet {
         let hex_key = Zeroizing::new(hex::encode(&plaintext[..]));
         let mut wallet = Self::from_hex(&hex_key)?;
         wallet.below_modern_kdf = below_modern_kdf;
+        wallet.legacy_aes128 = legacy_aes128;
         if let Some(declared) = file.address.as_deref() {
             let cleaned = declared.trim().trim_start_matches("0x");
             let declared_addr = H160::from_slice(
@@ -344,6 +376,66 @@ impl Wallet {
         self.below_modern_kdf
     }
 
+    /// Whether the keystore this came from wraps the key with AES-128.
+    pub fn legacy_aes128(&self) -> bool {
+        self.legacy_aes128
+    }
+
+    /// L9: this wallet's key as a v3 keystore wrapped with AES-256-CTR (PBKDF2-HMAC-SHA256 at
+    /// `iterations`, at least the modern floor; `dklen` 64 = 32 encryption + 32 MAC bytes; fresh
+    /// random salt and IV). It loads with [`Wallet::from_keystore`] here and in the training
+    /// worker. Used by `citrate-pool-coordinator keystore-reseal` (the operator re-seal step).
+    pub fn to_keystore_aes256(
+        &self,
+        passphrase: &str,
+        iterations: u32,
+    ) -> Result<String, WalletError> {
+        use aes::cipher::{KeyIvInit, StreamCipher};
+        if iterations < MIN_MODERN_PBKDF2_ITERS {
+            return Err(WalletError::WeakKdf {
+                iterations,
+                floor: MIN_MODERN_PBKDF2_ITERS,
+            });
+        }
+        let mut salt = [0u8; 32];
+        let mut iv = [0u8; 16];
+        getrandom::getrandom(&mut salt)
+            .and_then(|()| getrandom::getrandom(&mut iv))
+            .map_err(|e| WalletError::KeystoreIo(format!("os rng: {e}")))?;
+        let mut derived = Zeroizing::new([0u8; 64]);
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+            passphrase.as_bytes(),
+            &salt,
+            iterations,
+            &mut derived[..],
+        );
+        let mut ciphertext = Zeroizing::new(self.signing_key.to_bytes().to_vec());
+        ctr::Ctr128BE::<aes::Aes256>::new((&derived[0..32]).into(), (&iv).into())
+            .apply_keystream(&mut ciphertext[..]);
+        let mut hasher = Keccak256::new();
+        hasher.update(&derived[32..64]);
+        hasher.update(&ciphertext[..]);
+        let mac = hasher.finalize();
+        Ok(serde_json::json!({
+            "version": 3,
+            "address": hex::encode(self.address.as_bytes()),
+            "crypto": {
+                "cipher": "aes-256-ctr",
+                "cipherparams": { "iv": hex::encode(iv) },
+                "ciphertext": hex::encode(&ciphertext[..]),
+                "kdf": "pbkdf2",
+                "kdfparams": {
+                    "prf": "hmac-sha256",
+                    "c": iterations,
+                    "salt": hex::encode(salt),
+                    "dklen": 64,
+                },
+                "mac": hex::encode(mac),
+            },
+        })
+        .to_string())
+    }
+
     // BEGIN SHARED-KEYSTORE (PBA-L4-010)
     /// Emit the warnings gathered while loading. Call once logging is
     /// initialised: the wallet is loaded before the tracing subscriber (and
@@ -356,6 +448,12 @@ impl Wallet {
                 "keystore uses a below-modern PBKDF2 iteration count; \
                  re-mint with scrypt + AES-256 at next key rotation \
                  (ENCRYPT-S1 WP-10)"
+            );
+        }
+        if self.legacy_aes128 {
+            tracing::warn!(
+                "keystore wraps the key with AES-128-CTR; re-seal it with AES-256-CTR \
+                 (citrate-pool-coordinator keystore-reseal), then set {ENV_REQUIRE_AES256}=1"
             );
         }
     }
@@ -381,6 +479,7 @@ impl Wallet {
             signing_key,
             address,
             below_modern_kdf: None,
+            legacy_aes128: false,
         })
     }
 
@@ -866,5 +965,64 @@ mod tests {
         tracing::subscriber::with_default(sub, f);
         let bytes = cap.0.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
+    }
+
+    // ── L9: AES-256 keystores (red first: on main only aes-128-ctr loads) ──
+
+    #[test]
+    fn an_aes256_keystore_loads_and_the_reseal_round_trips() {
+        let w = Wallet::from_hex(TEST_HEX).unwrap();
+        let json = w
+            .to_keystore_aes256("correct horse", MIN_MODERN_PBKDF2_ITERS)
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["crypto"]["cipher"], "aes-256-ctr");
+        assert_eq!(v["crypto"]["kdfparams"]["dklen"], 64);
+        let path = std::env::temp_dir().join(format!("ks256-{}.json", std::process::id()));
+        std::fs::write(&path, &json).unwrap();
+        let back = Wallet::from_keystore(path.to_str().unwrap(), "correct horse").unwrap();
+        assert_eq!(back.address(), w.address());
+        assert!(!back.legacy_aes128());
+        assert!(matches!(
+            Wallet::from_keystore(path.to_str().unwrap(), "wrong"),
+            Err(WalletError::InvalidPassphrase)
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_aes128_keystore_still_loads_and_is_flagged() {
+        let path = std::env::temp_dir().join(format!("ks128-{}.json", std::process::id()));
+        std::fs::write(&path, build_keystore_json("pw")).unwrap();
+        let w = Wallet::from_keystore(path.to_str().unwrap(), "pw").unwrap();
+        assert!(w.legacy_aes128(), "flagged for re-seal");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_mismatched_dklen_or_unknown_cipher_is_refused() {
+        let w = Wallet::from_hex(TEST_HEX).unwrap();
+        let json = w.to_keystore_aes256("pw", MIN_MODERN_PBKDF2_ITERS).unwrap();
+        let path = std::env::temp_dir().join(format!("ksbad-{}.json", std::process::id()));
+        std::fs::write(&path, json.replace("\"dklen\":64", "\"dklen\":32")).unwrap();
+        assert!(matches!(
+            Wallet::from_keystore(path.to_str().unwrap(), "pw"),
+            Err(WalletError::UnsupportedKdfDklen(32))
+        ));
+        std::fs::write(&path, json.replace("aes-256-ctr", "aes-192-ctr")).unwrap();
+        assert!(matches!(
+            Wallet::from_keystore(path.to_str().unwrap(), "pw"),
+            Err(WalletError::UnsupportedCipher(_))
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_reseal_refuses_a_weak_iteration_count() {
+        let w = Wallet::from_hex(TEST_HEX).unwrap();
+        assert!(matches!(
+            w.to_keystore_aes256("pw", MIN_PBKDF2_ITERS),
+            Err(WalletError::WeakKdf { .. })
+        ));
     }
 }

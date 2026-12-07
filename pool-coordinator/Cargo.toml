@@ -63,6 +63,8 @@ ctr = "0.9"
 subtle = "2.5"
 # CP-B-005: wipe decrypted key material on drop (keystore decrypt path).
 zeroize = "1.8"
+# L9: random salt and IV for the AES-256 keystore re-seal (already in the lockfile).
+getrandom = "0.2"
 
 # Prometheus metrics
 metrics = "0.22"

@@ -32,9 +32,10 @@ for f in training-worker/src/wallet.rs pool-coordinator/src/wallet.rs; do
     fail=1
   fi
   # Every other copy of the key on the decrypt / from_hex path is wrapped too:
-  # the PBKDF2-derived key, the decrypted plaintext, and the decoded key bytes.
+  # the PBKDF2-derived key (16+16 or 32+32 bytes, AES-128 or AES-256 keystores),
+  # the decrypted plaintext, and the decoded key bytes.
   for wrapped in \
-    'let mut derived = Zeroizing::new([0u8; 32]);' \
+    'let mut derived = Zeroizing::new(vec![0u8; 2 * enc_len]);' \
     'let mut plaintext = Zeroizing::new(ciphertext.clone());' \
     'Zeroizing::new(hex::decode(trimmed)' \
     'let mut sk_bytes = Zeroizing::new([0u8; 32]);'; do
