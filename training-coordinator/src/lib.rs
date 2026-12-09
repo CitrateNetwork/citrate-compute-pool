@@ -46,6 +46,9 @@ pub mod fl_round;
 /// The delta-artifact upload route for federated LoRA rounds (HUP-S9.2).
 pub mod fl_upload;
 pub mod job;
+/// G-16: one contract call as an ERC-4337 v0.7 UserOp from a hybrid PQAccount (FL coordinator
+/// and FRL committer on the TOK1B chain), optionally paymaster-sponsored.
+pub mod pq_userop;
 pub mod state;
 pub mod store;
 pub mod submission;
