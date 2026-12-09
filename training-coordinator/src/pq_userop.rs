@@ -706,6 +706,10 @@ pub struct CallPlan {
     /// The account's `createAccount` factoryData from the ceremony book (the sponsor's proof
     /// that the sender is a block-0-factory PQAccount). Needed only for sponsorship.
     pub creation_factory_data: Option<Vec<u8>>,
+    /// The book's block-0 paymaster. Required with a sponsor: its answer must name exactly this
+    /// contract, so a wrong or compromised sponsor endpoint cannot have the account sign an op
+    /// paid and policed by another paymaster.
+    pub expected_paymaster: Option<H160>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -717,6 +721,30 @@ pub struct SendOptions {
     /// Explicit opt-in for a node that refuses eth_call from a contract (EIP-3607 on
     /// simulations): skip only the account pre-simulation and use this inner call gas.
     pub unsimulated_call_gas: Option<u64>,
+    /// Self-paid ops only: refuse when verification + call + pre-verification gas exceeds this
+    /// (the account's own SALT pays; a bad estimate must not drain it).
+    pub max_self_paid_gas: u64,
+}
+
+/// Default self-paid gas cap: ample for one FL call from a 3-of-5 account (~2.8M on the devnet).
+pub const DEFAULT_MAX_SELF_PAID_GAS: u64 = 4_000_000;
+
+/// The env seeds stay readable in /proc/<pid>/environ by root and by the same uid, so the tool
+/// never runs as root; the deploy runs it as a dedicated user with nothing else on the host
+/// (deploy/coordinator/FL_COORDINATOR_DEPLOY.md 4c).
+pub fn check_dedicated_user(euid: u32) -> Result<(), String> {
+    if euid == 0 {
+        return Err("refusing to run as root: run citrate-fl-pq-send as its dedicated service user \
+                    (the signer seeds would be readable in /proc/<pid>/environ by every root process)"
+            .into());
+    }
+    Ok(())
+}
+
+/// The effective uid from /proc/self/status text (`Uid: real effective saved fs`).
+pub fn effective_uid_from_status(status: &str) -> Option<u32> {
+    let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+    line.split_whitespace().nth(2)?.parse().ok()
 }
 
 #[derive(Debug, Clone)]
@@ -850,6 +878,19 @@ pub async fn send_call(
         Some(fd) => json!({"pqAccount": {"factoryData": format!("0x{}", hex::encode(fd))}}),
         None => json!({}),
     };
+    if paymaster.is_some() && plan.expected_paymaster.is_none() {
+        return Err("a sponsored send needs the book's paymaster (--paymaster-address)".into());
+    }
+    let check_pm = |f: (H160, U256, U256, Vec<u8>)| -> Result<(H160, U256, U256, Vec<u8>), String> {
+        match plan.expected_paymaster {
+            Some(want) if f.0 != want => Err(format!(
+                "the sponsor named paymaster {}, not the book's paymaster {}",
+                format_address(f.0),
+                format_address(want)
+            )),
+            _ => Ok(f),
+        }
+    };
     if let Some(pm) = paymaster {
         let stub = pm
             .call(
@@ -857,7 +898,7 @@ pub async fn send_call(
                 json!([op.unpacked(), ep, chain_hex(plan.chain_id), context]),
             )
             .await?;
-        op.paymaster = Some(paymaster_fields(&stub)?);
+        op.paymaster = Some(check_pm(paymaster_fields(&stub)?)?);
     }
     let est = bundler
         .call("eth_estimateUserOperationGas", json!([op.unpacked(), ep]))
@@ -868,6 +909,16 @@ pub async fn send_call(
     op.verification_gas = (est_v * U256::from(13u64) / U256::from(10u64)).max(op.verification_gas);
     op.pre_verification_gas = est_p * U256::from(11u64) / U256::from(10u64);
     op.call_gas = op.call_gas.max(est_c);
+    if paymaster.is_none() {
+        let total = op.verification_gas + op.call_gas + op.pre_verification_gas;
+        if total > U256::from(opts.max_self_paid_gas) {
+            return Err(format!(
+                "self-paid gas {total} (verification + call + pre-verification) is over the cap {} \
+                 (--max-self-paid-gas)",
+                opts.max_self_paid_gas
+            ));
+        }
+    }
     let mut out = SendOutcome {
         sent: false,
         simulated,
@@ -893,7 +944,7 @@ pub async fn send_call(
                 json!([req.unpacked(), ep, chain_hex(plan.chain_id), context]),
             )
             .await?;
-        op.paymaster = Some(paymaster_fields(&data)?);
+        op.paymaster = Some(check_pm(paymaster_fields(&data)?)?);
     }
     let packed = unpacked_to_packed(&op.unpacked())?;
     let hash = user_op_hash(&packed, plan.entry_point, plan.chain_id);
