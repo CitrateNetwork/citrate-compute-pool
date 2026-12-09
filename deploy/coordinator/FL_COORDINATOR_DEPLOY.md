@@ -295,6 +295,52 @@ op run --env-file=/etc/citrate-fl-coordinator/frl.env -- \
 
 `PUBLIC_ROUND_1_DRAFT.md` has the exact call, its calldata and the cluster id it returns.
 
+## 4c. On the TOK1B chain: the sends leave from PQ accounts (owner round 8 item 4, CUTOVER G-16)
+
+The TOK1B chain (the soak and the final genesis) refuses the plain EOA transactions of section 4b:
+an EOA may only call the PQAccount factory or the EntryPoint, and it cannot hold SALT. The two FL
+keys become two block-0 hybrid PQAccounts from the ceremony kit, and every chain write is a UserOp
+sent by `citrate-fl-pq-send` (training-coordinator) through the bundler:
+
+| Role | Block-0 PQAccount | Calls (nothing else) |
+|---|---|---|
+| FRL committer | `role:FLCommitter` | `FederatedRoundLedger.registerCluster`, `commitRound` (value 0) |
+| FL coordinator | `role:FLCoordinator` | `WorkMarket.postPayout` (value = the offer's coordinator bond), `claimBond`, `withdraw` |
+
+- **Signature:** each signer is a hybrid pair: ML-DSA-65 (context `citrate-pq-account/v1/userop`)
+  AND its own secp256k1 EIP-191 co-signature over the userOpHash, `--signers` picks the pairs
+  (indices in the account's signer list; at least the account's threshold). Each ML-DSA signature
+  is verified locally before the op leaves.
+- **Secrets:** `fl-pq.env` (example: `fl-pq.env.example`) holds `op://` REFERENCES by 1Password item
+  ID only. `op run` resolves `FL_PQ_SIGNER_<i>_MLDSA65_SEED` / `FL_PQ_SIGNER_<i>_SECP256K1_SEED` (the
+  kit item's `signer_<i>_ml_dsa_65_seed` / `signer_<i>_secp256k1_seed`) and `BUNDLER_API_KEY`; the
+  tool removes each from its environment on read and zeroizes it.
+- **Gas:** `--paymaster https://bundler.citrate.ai/paymaster --creation-file <account>.factoryData`
+  asks the block-0 verifying paymaster (citrate-bundler `sponsor/`, rules `fl-commit` / `fl-payout`
+  in its DEPLOY.md); the creation file is the account's `createAccount` data from the ceremony book
+  (the sponsor's proof that it is a block-0-factory account). Without `--paymaster` the account
+  pays its own gas.
+- **Transport:** TLS 1.3 offering only X25519MLKEM768 (the workspace `pq-tls` policy); plain http
+  only for a loopback devnet with `--allow-plaintext-local`.
+- Dry run unless `--send` (simulates from the account, estimates, asks for no sponsorship, signs
+  nothing).
+- **Known node gap (2026-12-09, reported to the lead):** Citrate nodes apply EIP-3607 to `eth_call` /
+  `eth_estimateGas` (a call FROM a contract is refused) and ignore `eth_call` state overrides. The
+  tool then refuses unless `--unsimulated-call-gas N` is given (skips only the account
+  pre-simulation), and the stock v0.7 bundler cannot simulate at all until the node RPC is fixed.
+
+```bash
+op run --env-file /etc/citrate-fl-coordinator/fl-pq.env -- \
+  /opt/citrate-fl/bin/citrate-fl-pq-send register \
+    --rpc https://rpc.citrate.ai --bundler https://bundler.citrate.ai/rpc \
+    --paymaster https://bundler.citrate.ai/paymaster --creation-file /etc/citrate-fl-coordinator/committer.factoryData \
+    --chain-id 40204 --entry-point <book EntryPoint> --account <book role:FLCommitter> --signers 0,1,2 \
+    --ledger <book FederatedRoundLedger> --salt-label citrate-public-round/1 --rules 3,4,8,32768,-32768,1,1,3600
+# then the same with --send after the owner's go
+```
+
+`frl-send.py` (section 4b) stays for r1007 only.
+
 ## 5. Health check
 
 Run after start and after every change:
