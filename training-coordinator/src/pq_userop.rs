@@ -714,11 +714,16 @@ pub struct SendOptions {
     pub send: bool,
     pub receipt_poll_ms: u64,
     pub receipt_timeout_ms: u64,
+    /// Explicit opt-in for a node that refuses eth_call from a contract (EIP-3607 on
+    /// simulations): skip only the account pre-simulation and use this inner call gas.
+    pub unsimulated_call_gas: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SendOutcome {
     pub sent: bool,
+    /// false when the node could not simulate the call from the account (see SendOptions).
+    pub simulated: bool,
     pub user_op_hash: [u8; 32],
     pub success: Option<bool>,
     pub tx_hash: Option<String>,
@@ -778,17 +783,34 @@ pub async fn send_call(
         ));
     }
     let inner = json!({"from": acct, "to": format_address(plan.target), "value": qty(plan.value), "data": format!("0x{}", hex::encode(&plan.data))});
-    node.call("eth_call", json!([inner, "latest"]))
-        .await
-        .map_err(|e| format!("simulation from the account failed: {e}"))?;
+    // Citrate nodes apply EIP-3607 to eth_call / eth_estimateGas, so a call FROM a contract
+    // (the account) cannot be simulated there. Refuse unless the operator opted in explicitly.
+    let mut simulated = true;
+    match node.call("eth_call", json!([inner, "latest"])).await {
+        Ok(_) => {}
+        Err(e) if e.contains("RejectCallerWithCode") => match opts.unsimulated_call_gas {
+            Some(_) => simulated = false,
+            None => {
+                return Err(format!(
+                    "the node refuses eth_call from a contract address (EIP-3607 applied to \
+                     simulations), so the call cannot be simulated from the account; fix the node \
+                     or pass --unsimulated-call-gas N to skip only this pre-simulation ({e})"
+                ))
+            }
+        },
+        Err(e) => return Err(format!("simulation from the account failed: {e}")),
+    }
     let nonce_raw = node
         .call("eth_call", json!([{"to": format_address(plan.entry_point), "data": format!("0x{}", hex::encode(get_nonce_calldata(plan.account)))}, "latest"]))
         .await?;
     let nonce = U256::from_big_endian(&parse_hex_bytes(&nonce_raw, "getNonce")?);
-    let inner_gas = parse_qty(
-        &node.call("eth_estimateGas", json!([inner])).await?,
-        "eth_estimateGas",
-    )?;
+    let inner_gas = match (simulated, opts.unsimulated_call_gas) {
+        (false, Some(g)) => U256::from(g),
+        _ => parse_qty(
+            &node.call("eth_estimateGas", json!([inner])).await?,
+            "eth_estimateGas",
+        )?,
+    };
     let gas_price = parse_qty(&node.call("eth_gasPrice", json!([])).await?, "eth_gasPrice")?;
 
     let n = signers.len() as u64;
@@ -848,6 +870,7 @@ pub async fn send_call(
     op.call_gas = op.call_gas.max(est_c);
     let mut out = SendOutcome {
         sent: false,
+        simulated,
         user_op_hash: [0u8; 32],
         success: None,
         tx_hash: None,

@@ -20,6 +20,10 @@
 //! Secrets (references in fl-pq.env, by 1Password item ID; `op run` resolves them):
 //! `FL_PQ_SIGNER_<i>_MLDSA65_SEED`, `FL_PQ_SIGNER_<i>_SECP256K1_SEED` for each `--signers` index,
 //! and `BUNDLER_API_KEY` (the gate's bk_ key). Each is removed from the environment on read.
+//!
+//! `--unsimulated-call-gas N`: explicit opt-in for a node that refuses eth_call from a contract
+//! address (EIP-3607 applied to simulations, Citrate today): skips only the pre-simulation from
+//! the account and uses N as the inner call gas. Without it such a node refuses the send.
 
 use std::collections::BTreeMap;
 
@@ -192,6 +196,10 @@ async fn main() -> anyhow::Result<()> {
             send,
             receipt_poll_ms: 2_000,
             receipt_timeout_ms: 120_000,
+            unsimulated_call_gas: match m.get("unsimulated-call-gas") {
+                Some(v) => Some(v.parse().context("--unsimulated-call-gas")?),
+                None => None,
+            },
         },
     )
     .await
@@ -200,6 +208,9 @@ async fn main() -> anyhow::Result<()> {
         "gas           call {} verification {} preVerification {}",
         out.call_gas, out.verification_gas, out.pre_verification_gas
     );
+    if !out.simulated {
+        println!("WARNING       the node could not simulate the call from the account (EIP-3607); --unsimulated-call-gas was used");
+    }
     if !out.sent {
         println!("dry run: nothing signed or sent, no sponsorship requested (add --send after the owner's go)");
         return Ok(());
