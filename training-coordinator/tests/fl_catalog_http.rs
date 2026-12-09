@@ -9,9 +9,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use citrate_training_coordinator::api::{lease_digest, router, Coordinator};
 use citrate_training_coordinator::fl_catalog::{
-    adapter_fetch_digest, catalog_router, recover_envelope, round_dir, Catalog, OperatorSigner,
-    RoundKind, RoundMeta, ADAPTER_SHA_HEADER, FETCH_SIG_HEADER, FETCH_TS_HEADER, FETCH_WINDOW_SECS,
-    RECORD_DIGEST_HEADER,
+    adapter_fetch_digest, catalog_router, recover_envelope, round_dir, verify_envelope_hybrid,
+    Catalog, CatalogueMldsaKey, OperatorSigner, RoundKind, RoundMeta, ADAPTER_SHA_HEADER,
+    FETCH_SIG_HEADER, FETCH_TS_HEADER, FETCH_WINDOW_SECS, RECORD_DIGEST_HEADER,
 };
 use citrate_training_coordinator::fl_round::{
     recompute_roots, Bundle, BundleParticipant, Exclusion, BUNDLE_VERSION,
@@ -36,8 +36,13 @@ fn wallet(n: u64) -> Wallet {
 fn operator() -> OperatorSigner {
     let w = wallet(99);
     let a = w.address();
-    OperatorSigner::new(w, a).expect("operator")
+    OperatorSigner::new(w, a)
+        .expect("operator")
+        .with_catalogue_key(CatalogueMldsaKey::from_seed(CAT_SEED).expect("catalogue key"))
 }
+
+/// Test catalogue ML-DSA-65 seed (fixed pattern, test only).
+const CAT_SEED: [u8; 32] = [0x5au8; 32];
 
 fn tmpdir(name: &str) -> std::path::PathBuf {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -362,6 +367,9 @@ async fn catalog_signed_by_operator_key() {
     assert_eq!(mine["leaseHours"], 6);
     assert_eq!(mine["configHash"], hex0x(&e.cfg.config_hash()));
     assert_eq!(recover_envelope(&v), Ok(op));
+    // Hybrid: the served list carries both halves and both verify (lead 2026-12-09).
+    let cat = CatalogueMldsaKey::from_seed(CAT_SEED).expect("catalogue key");
+    assert_eq!(verify_envelope_hybrid(&v, op, cat.public_key()), Ok(()));
 
     // Tampering with any entry breaks the signature.
     let mut t = v.clone();

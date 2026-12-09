@@ -23,9 +23,19 @@
 //! for the counts runs on a clone, and nothing here writes the state or the
 //! store.
 //!
-//! **Signatures.** The catalogue and the detail are signed by the operator key:
-//! `sig` is EIP-191 (`personal_sign`) over `keccak256(canonical JSON of the
-//! body without sig)`, 65 bytes `r ‖ s ‖ v` with `v` 27 or 28, `0x` hex.
+//! **Signatures (hybrid).** The catalogue and the detail carry two signatures over the
+//! same body, the canonical JSON without `sig` and `sigMldsa65`; a consumer requires both:
+//! - `sig`: the operator key, EIP-191 (`personal_sign`) over `keccak256(canonical JSON)`,
+//!   65 bytes `r ‖ s ‖ v` with `v` 27 or 28, `0x` hex (checked against
+//!   `flCoordinator.operatorAddress`);
+//! - `sigMldsa65`: the catalogue's ML-DSA-65 key (FIPS 204 pure, context
+//!   [`CATALOGUE_MLDSA_CTX`]) over that same 32-byte `keccak256(canonical JSON)`, 3309 bytes,
+//!   `0x` hex (checked against the pinned `flCoordinator.operatorMldsaPub`).
+//!
+//! The ML-DSA key is generated once on the FL host (`citrate-training-coordinator pq-keygen`),
+//! never leaves it and is never any PQAccount's signer (CUTOVER CUT-187); a signer without it
+//! refuses to sign (lead decision 2026-12-09: classical only as half of a hybrid).
+//!
 //! Canonical JSON: object keys sorted by byte order at every depth, no
 //! whitespace, strings escaped as `serde_json` does, integers only.
 //!
@@ -417,8 +427,239 @@ fn write_canonical(v: &Value, out: &mut String) -> Result<(), String> {
 
 /// The digest the operator signs for `body` (which must not contain `sig`).
 pub fn envelope_digest(body: &Value) -> Result<B32, String> {
-    let inner = keccak(&[canonical_json(body)?.as_bytes()]);
+    let inner = envelope_inner_digest(body)?;
     Ok(keccak(&[EIP191_PREFIX, &inner]))
+}
+
+/// `keccak256(canonical JSON of body)`: what the ML-DSA-65 half signs (and what the EIP-191
+/// half wraps). `body` must contain neither signature field.
+pub fn envelope_inner_digest(body: &Value) -> Result<B32, String> {
+    Ok(keccak(&[canonical_json(body)?.as_bytes()]))
+}
+
+/// The envelope field of the ML-DSA-65 half.
+pub const SIG_MLDSA_FIELD: &str = "sigMldsa65";
+/// FIPS 204 context of the catalogue's ML-DSA-65 signatures.
+pub const CATALOGUE_MLDSA_CTX: &[u8] = b"citrate-fl-catalogue/v1";
+const MLDSA65_PK_LEN: usize = 1952;
+const MLDSA65_SIG_LEN: usize = 3309;
+
+/// ML-DSA-65 verify of `sig` over a 32-byte digest under `ctx`.
+pub fn mldsa65_verify_ctx(pk: &[u8], ctx: &[u8], digest: &B32, sig: &[u8]) -> bool {
+    use libcrux_ml_dsa::ml_dsa_65::{verify, MLDSA65Signature, MLDSA65VerificationKey};
+    let (Ok(pk), Ok(sig)) = (
+        <[u8; MLDSA65_PK_LEN]>::try_from(pk),
+        <[u8; MLDSA65_SIG_LEN]>::try_from(sig),
+    ) else {
+        return false;
+    };
+    verify(
+        &MLDSA65VerificationKey::new(pk),
+        digest,
+        ctx,
+        &MLDSA65Signature::new(sig),
+    )
+    .is_ok()
+}
+
+/// The catalogue's ML-DSA-65 key: a 32-byte FIPS 204 seed generated once on the FL host
+/// ([`catalogue_keygen`]), held zeroizing; the expanded key exists only during one signature.
+pub struct CatalogueMldsaKey {
+    seed: zeroize::Zeroizing<[u8; 32]>,
+    pk: Vec<u8>,
+}
+
+impl std::fmt::Debug for CatalogueMldsaKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CatalogueMldsaKey({})", hex0x(&self.public_key_keccak()))
+    }
+}
+
+fn mldsa_expand(seed: &[u8; 32]) -> (zeroize::Zeroizing<[u8; 4032]>, [u8; MLDSA65_PK_LEN]) {
+    let mut sk = zeroize::Zeroizing::new([0u8; 4032]);
+    let mut pk = [0u8; MLDSA65_PK_LEN];
+    libcrux_ml_dsa::ml_dsa_65::portable::generate_key_pair_mut(*seed, &mut sk, &mut pk);
+    (sk, pk)
+}
+
+impl CatalogueMldsaKey {
+    pub fn from_seed(seed: [u8; 32]) -> Result<Self, String> {
+        let seed = zeroize::Zeroizing::new(seed);
+        if seed.iter().all(|b| *b == 0) {
+            return Err("an all-zero catalogue seed is refused".into());
+        }
+        let (_sk, pk) = mldsa_expand(&seed);
+        Ok(Self {
+            seed,
+            pk: pk.to_vec(),
+        })
+    }
+
+    /// Load the seed file: a regular file (O_NOFOLLOW), owned by this process's user, mode
+    /// 0400/0600, 64 hex characters; its public key must hash to `declared_keccak` (0x hex),
+    /// so a wrong file on the host refuses the boot.
+    pub fn load(path: &Path, declared_keccak: &str) -> Result<Self, String> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        // lstat, open, then fstat: the opened file must be the same inode lstat saw, so a symlink
+        // swapped in between is refused too.
+        let link = std::fs::symlink_metadata(path)
+            .map_err(|_| format!("{}: cannot be read", path.display()))?;
+        if !link.file_type().is_file() {
+            return Err(format!(
+                "{}: must be a regular file (not a symlink)",
+                path.display()
+            ));
+        }
+        let mut f = std::fs::File::open(path)
+            .map_err(|_| format!("{}: cannot be opened", path.display()))?;
+        let md = f.metadata().map_err(|e| e.to_string())?;
+        if !md.is_file() || md.dev() != link.dev() || md.ino() != link.ino() {
+            return Err(format!("{}: changed while it was opened", path.display()));
+        }
+        if md.mode() & 0o077 != 0 {
+            return Err(format!(
+                "{}: must be owner-only (0400 or 0600)",
+                path.display()
+            ));
+        }
+        if md.uid() != effective_uid() {
+            return Err(format!(
+                "{}: must be owned by the coordinator's user",
+                path.display()
+            ));
+        }
+        let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(67));
+        f.by_ref()
+            .take(67)
+            .read_to_end(&mut raw)
+            .map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&raw).map_err(|_| "the catalogue seed is not text")?;
+        let t = text.trim_end_matches(['\n', '\r']);
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        if t.len() != 64 || hex::decode_to_slice(t, seed.as_mut()).is_err() {
+            return Err("the catalogue seed file must hold exactly 64 hex characters".into());
+        }
+        let key = Self::from_seed(*seed)?;
+        let want = declared_keccak.trim().to_ascii_lowercase();
+        if hex0x(&key.public_key_keccak()) != want {
+            return Err("the catalogue key is not the declared one (CITRATE_COORDINATOR_OPERATOR_MLDSA_PUB_KECCAK)".into());
+        }
+        Ok(key)
+    }
+
+    pub fn public_key(&self) -> &[u8] {
+        &self.pk
+    }
+
+    pub fn public_key_keccak(&self) -> B32 {
+        keccak(&[&self.pk])
+    }
+
+    /// ML-DSA-65 over a 32-byte digest under [`CATALOGUE_MLDSA_CTX`], hedged, verified locally.
+    pub fn sign_digest(&self, digest: &B32) -> Result<Vec<u8>, String> {
+        let mut rnd = zeroize::Zeroizing::new([0u8; 32]);
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, rnd.as_mut());
+        let (sk, _pk) = mldsa_expand(&self.seed);
+        let mut sig = [0u8; MLDSA65_SIG_LEN];
+        libcrux_ml_dsa::ml_dsa_65::portable::sign_mut(
+            &sk,
+            digest,
+            CATALOGUE_MLDSA_CTX,
+            *rnd,
+            &mut sig,
+        )
+        .map_err(|_| "ML-DSA-65 catalogue signing failed".to_string())?;
+        if !mldsa65_verify_ctx(&self.pk, CATALOGUE_MLDSA_CTX, digest, &sig) {
+            return Err("an ML-DSA-65 catalogue signature failed its local verification".into());
+        }
+        Ok(sig.to_vec())
+    }
+}
+
+/// The effective uid, from `/proc/self/status` on Linux; elsewhere the owner of a fresh file.
+fn effective_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(st) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(uid) = st
+            .lines()
+            .find(|l| l.starts_with("Uid:"))
+            .and_then(|l| l.split_whitespace().nth(2))
+            .and_then(|v| v.parse().ok())
+        {
+            return uid;
+        }
+    }
+    let p = std::env::temp_dir().join(format!("cp-uid-probe-{}", std::process::id()));
+    let uid = std::fs::write(&p, b"")
+        .ok()
+        .and_then(|_| std::fs::metadata(&p).ok())
+        .map(|m| m.uid())
+        .unwrap_or(u32::MAX);
+    let _ = std::fs::remove_file(&p);
+    uid
+}
+
+/// `citrate-training-coordinator pq-keygen --out FILE`: generate the catalogue's ML-DSA-65 seed
+/// ONCE on the FL host into a new owner-only (0400) file (never overwrites), returning the public
+/// key. Only the public key (and its keccak) is ever printed or published.
+pub fn catalogue_keygen(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut());
+    let key = CatalogueMldsaKey::from_seed(*seed)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true) // O_CREAT|O_EXCL: never follows or replaces anything at `path`
+        .mode(0o400)
+        .open(path)
+        .map_err(|e| {
+            format!(
+                "{}: {} (pq-keygen never overwrites a key)",
+                path.display(),
+                e.kind()
+            )
+        })?;
+    let text = zeroize::Zeroizing::new(format!("{}\n", hex::encode(*seed)));
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    f.sync_all().map_err(|e| e.to_string())?;
+    Ok(key.public_key().to_vec())
+}
+
+/// Check BOTH halves of a signed envelope: `sig` recovers to `operator` and `sigMldsa65`
+/// verifies under `mldsa_pub`, both over the body without either field. Fails closed.
+pub fn verify_envelope_hybrid(env: &Value, operator: H160, mldsa_pub: &[u8]) -> Result<(), String> {
+    let mut body = env.clone();
+    let obj = body
+        .as_object_mut()
+        .ok_or("the envelope is not an object")?;
+    let pq = obj
+        .remove(SIG_MLDSA_FIELD)
+        .and_then(|s| s.as_str().map(str::to_owned))
+        .ok_or("the envelope has no ML-DSA-65 signature")?;
+    let pq = hex::decode(pq.strip_prefix("0x").ok_or("sigMldsa65 is not 0x hex")?)
+        .map_err(|_| "sigMldsa65 is not hex")?;
+    let classical = recover_envelope(&body)?;
+    if classical != operator {
+        return Err("the classical signature is not the operator's".into());
+    }
+    obj_remove_sig(&mut body);
+    if !mldsa65_verify_ctx(
+        mldsa_pub,
+        CATALOGUE_MLDSA_CTX,
+        &envelope_inner_digest(&body)?,
+        &pq,
+    ) {
+        return Err("the ML-DSA-65 signature does not verify under the pinned key".into());
+    }
+    Ok(())
+}
+
+fn obj_remove_sig(body: &mut Value) {
+    if let Some(o) = body.as_object_mut() {
+        o.remove("sig");
+    }
 }
 
 /// Recover the signer of a signed envelope. A consumer compares the result
@@ -433,6 +674,8 @@ pub fn recover_envelope(env: &Value) -> Result<H160, String> {
         .remove("sig")
         .and_then(|s| s.as_str().map(str::to_owned))
         .ok_or("the envelope has no sig")?;
+    // Both halves sign the body without either signature field.
+    obj.remove(SIG_MLDSA_FIELD);
     let mut raw = hex::decode(sig.strip_prefix("0x").ok_or("sig is not 0x hex")?)
         .map_err(|_| "sig is not hex")?;
     if raw.len() != 65 || !(raw[64] == 27 || raw[64] == 28) {
@@ -446,6 +689,8 @@ pub fn recover_envelope(env: &Value) -> Result<H160, String> {
 /// [`Wallet`], whose `Debug` never prints it.
 pub struct OperatorSigner {
     wallet: Wallet,
+    /// The ML-DSA-65 half. Without it [`OperatorSigner::sign`] refuses (hybrid only).
+    mldsa: Option<CatalogueMldsaKey>,
 }
 
 impl OperatorSigner {
@@ -453,15 +698,36 @@ impl OperatorSigner {
     /// the host refuses the boot instead of signing as an unknown address.
     pub fn new(wallet: Wallet, declared: H160) -> Result<Self, String> {
         wallet.verify_address(declared).map_err(|e| e.to_string())?;
-        Ok(Self { wallet })
+        Ok(Self {
+            wallet,
+            mldsa: None,
+        })
+    }
+
+    /// Attach the catalogue's ML-DSA-65 key (required before anything is signed).
+    pub fn with_catalogue_key(mut self, key: CatalogueMldsaKey) -> Self {
+        self.mldsa = Some(key);
+        self
+    }
+
+    /// The ML-DSA-65 public key, once attached (published in the network profile).
+    pub fn mldsa_public_key(&self) -> Option<&[u8]> {
+        self.mldsa.as_ref().map(CatalogueMldsaKey::public_key)
     }
 
     pub fn address(&self) -> H160 {
         self.wallet.address()
     }
 
-    /// `body` plus its `sig`.
+    /// `body` plus `sigMldsa65` and `sig`, both over `body` as given. Refuses without the
+    /// ML-DSA-65 key: a classical-only signature is never produced.
     pub fn sign(&self, mut body: Value) -> Result<Value, String> {
+        let mldsa = self
+            .mldsa
+            .as_ref()
+            .ok_or("no ML-DSA-65 catalogue key: a classical-only signature is refused")?;
+        let inner = envelope_inner_digest(&body)?;
+        let pq = mldsa.sign_digest(&inner)?;
         let d = envelope_digest(&body)?;
         let mut sig = self
             .wallet
@@ -471,6 +737,9 @@ impl OperatorSigner {
         body.as_object_mut()
             .ok_or("the body is not an object")?
             .insert("sig".into(), Value::String(hex0x(&sig)));
+        body.as_object_mut()
+            .ok_or("the body is not an object")?
+            .insert(SIG_MLDSA_FIELD.into(), Value::String(hex0x(&pq)));
         Ok(body)
     }
 }
