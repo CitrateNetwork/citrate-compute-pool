@@ -1191,3 +1191,8 @@ pub fn catalog_router(
 mod tests {
     include!("fl_catalog_tests.rs");
 }
+
+#[cfg(test)]
+mod hybrid_tests {
+    include!("fl_catalog_hybrid_tests.rs");
+}
