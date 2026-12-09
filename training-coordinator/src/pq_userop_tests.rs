@@ -240,6 +240,7 @@ fn plan(value: u64) -> CallPlan {
             d
         },
         creation_factory_data: Some(vec![0x4e, 0x81, 0xf6, 0x50]),
+        expected_paymaster: Some(addr(PM)),
     }
 }
 
@@ -258,7 +259,7 @@ fn run(s: &std::sync::Arc<Script>, paymaster: bool, p: &CallPlan, send: bool) ->
         if paymaster { Some(&pm as &dyn Rpc) } else { None },
         p,
         &signers(),
-        SendOptions { send, receipt_poll_ms: 1, receipt_timeout_ms: 2_000, unsimulated_call_gas: None },
+        SendOptions { send, receipt_poll_ms: 1, receipt_timeout_ms: 2_000, unsimulated_call_gas: None, max_self_paid_gas: DEFAULT_MAX_SELF_PAID_GAS },
     ))
 }
 
@@ -433,10 +434,57 @@ fn a_node_refusing_contract_callers_needs_an_explicit_opt_in() {
             Some(&pm as &dyn Rpc),
             &plan(0),
             &signers(),
-            SendOptions { send: true, receipt_poll_ms: 1, receipt_timeout_ms: 2_000, unsimulated_call_gas: Some(400_000) },
+            SendOptions { send: true, receipt_poll_ms: 1, receipt_timeout_ms: 2_000, unsimulated_call_gas: Some(400_000), max_self_paid_gas: DEFAULT_MAX_SELF_PAID_GAS },
         ))
         .expect("sent with the opt-in");
     assert_eq!(out.success, Some(true));
     assert!(!out.simulated);
     assert!(out.call_gas >= U256::from(400_000u64));
+}
+
+// ---- REVIEWER-C2 notes on #80 ----
+
+/// The sponsor's answer must name the book's block-0 paymaster: a compromised or misconfigured
+/// sponsor endpoint must not get the account to sign an op paid (and policed) by another contract.
+#[test]
+fn the_paymaster_must_be_the_books() {
+    let s = scripted(true, true);
+    let mut p = plan(0);
+    p.expected_paymaster = Some(addr("0x00000000000000000000000000000000000000f0"));
+    let e = run(&s, true, &p, true).expect_err("refused");
+    assert!(e.contains("not the book's paymaster"), "{e}");
+    assert!(s.params("bundler", "eth_sendUserOperation").is_empty());
+
+    let s = scripted(true, true);
+    let mut p = plan(0);
+    p.expected_paymaster = None;
+    let e = run(&s, true, &p, true).expect_err("refused");
+    assert!(e.contains("--paymaster-address"), "{e}");
+}
+
+/// A self-paid op spends the account's own SALT: the gas the bundler estimates is capped.
+#[test]
+fn self_paid_gas_is_capped() {
+    let s = scripted(false, true);
+    let node = (s.clone(), "node");
+    let bundler = (s.clone(), "bundler");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let opts = |cap| SendOptions { send: true, receipt_poll_ms: 1, receipt_timeout_ms: 2_000, unsimulated_call_gas: None, max_self_paid_gas: cap };
+    let e = rt
+        .block_on(send_call(&node, &bundler, None, &plan(0), &signers(), opts(500_000)))
+        .expect_err("over the cap");
+    assert!(e.contains("self-paid gas"), "{e}");
+    assert!(s.params("bundler", "eth_sendUserOperation").is_empty());
+    let ok = rt.block_on(send_call(&node, &bundler, None, &plan(0), &signers(), opts(DEFAULT_MAX_SELF_PAID_GAS)));
+    assert_eq!(ok.expect("under the cap").success, Some(true));
+}
+
+/// The env seeds stay readable in /proc/<pid>/environ by root and the same uid, so the tool
+/// refuses to run as root (the deploy runs it as a dedicated user with nothing else on it).
+#[test]
+fn refuses_to_run_as_root() {
+    assert!(check_dedicated_user(0).is_err());
+    assert!(check_dedicated_user(997).is_ok());
+    assert_eq!(effective_uid_from_status("Name:\tx\nUid:\t1001\t1001\t1001\t1001\n"), Some(1001));
+    assert_eq!(effective_uid_from_status("Name:\tx\n"), None);
 }
