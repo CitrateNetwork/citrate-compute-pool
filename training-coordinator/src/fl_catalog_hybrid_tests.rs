@@ -96,3 +96,27 @@ fn the_ml_dsa_half_is_bound_to_the_catalogue_context() {
     assert!(!mldsa65_verify_ctx(k.public_key(), b"citrate-pq-account/v1/userop", &d, &sig));
     assert!(!mldsa65_verify_ctx(k.public_key(), b"", &d, &sig));
 }
+
+/// Writes the cross-repo golden citrate-core's catalogue verifier pins (run on demand:
+/// `CP_GOLDEN_OUT=/path cargo test -p citrate-training-coordinator write_core_golden -- --ignored`).
+/// Test keys only: operator 0x...7101 pattern key, catalogue seed [0x61; 32].
+#[test]
+#[ignore]
+fn write_core_golden() {
+    let Ok(out) = std::env::var("CP_GOLDEN_OUT") else { return };
+    let (w, a) = wallet();
+    let k = CatalogueMldsaKey::from_seed([0x61u8; 32]).unwrap();
+    let pk = k.public_key().to_vec();
+    let s = OperatorSigner::new(w, a).unwrap().with_catalogue_key(k);
+    let env = s
+        .sign(serde_json::json!({"v": 1, "chainId": 40204, "issuedAt": 1_900_000_000u64, "rounds": []}))
+        .unwrap();
+    assert_eq!(verify_envelope_hybrid(&env, a, &pk), Ok(()));
+    let golden = serde_json::json!({
+        "note": "written once by citrate-compute-pool fl_catalog_hybrid_tests::write_core_golden; test keys only",
+        "operatorAddress": format!("{a:?}"),
+        "operatorMldsaPub": hex0x(&pk),
+        "envelope": env,
+    });
+    std::fs::write(out, serde_json::to_string_pretty(&golden).unwrap()).unwrap();
+}
