@@ -324,6 +324,10 @@ sent by `citrate-fl-pq-send` (training-coordinator) through the bundler:
   only for a loopback devnet with `--allow-plaintext-local`.
 - Dry run unless `--send` (simulates from the account, estimates, asks for no sponsorship, signs
   nothing).
+- **Known node gap (2026-12-09, reported to the lead):** Citrate nodes apply EIP-3607 to `eth_call` /
+  `eth_estimateGas` (a call FROM a contract is refused) and ignore `eth_call` state overrides. The
+  tool then refuses unless `--unsimulated-call-gas N` is given (skips only the account
+  pre-simulation), and the stock v0.7 bundler cannot simulate at all until the node RPC is fixed.
 
 ```bash
 op run --env-file /etc/citrate-fl-coordinator/fl-pq.env -- \
