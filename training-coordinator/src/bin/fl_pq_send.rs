@@ -5,7 +5,8 @@
 //! block-0 paymaster. Dry run unless `--send`.
 //!
 //! ```text
-//! sudo -u citrate-fl-send op run --env-file fl-pq-<committer|coordinator>.env -- citrate-fl-pq-send <cmd> \
+//! (as user citrate-fl-commit or citrate-fl-coord, from its systemd unit; deploy doc 4c)
+//! op run --env-file fl-pq-<committer|coordinator>.env -- env -u OP_SERVICE_ACCOUNT_TOKEN citrate-fl-pq-send <cmd> \
 //!   --rpc https://rpc.citrate.ai --bundler https://bundler.citrate.ai/rpc \
 //!   [--paymaster https://bundler.citrate.ai/paymaster --paymaster-address 0x<book paymaster> \
 //!    --creation-file committer.factoryData] [--max-self-paid-gas N] \
