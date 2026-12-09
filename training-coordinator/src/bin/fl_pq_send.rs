@@ -7,7 +7,8 @@
 //! ```text
 //! op run --env-file fl-pq.env -- citrate-fl-pq-send <cmd> \
 //!   --rpc https://rpc.citrate.ai --bundler https://bundler.citrate.ai/rpc \
-//!   [--paymaster https://bundler.citrate.ai/paymaster --creation-file committer.factoryData] \
+//!   [--paymaster https://bundler.citrate.ai/paymaster --paymaster-address 0x<book paymaster> \
+//!    --creation-file committer.factoryData] [--max-self-paid-gas N] \
 //!   --chain-id 40204 --entry-point 0x... --account 0x<role PQAccount> --signers 0[,1,2] [--send]
 //!
 //!   register --ledger 0x... --salt-label citrate-public-round/1 --rules 3,4,8,32768,-32768,1,1,3600
@@ -32,8 +33,9 @@ use ethereum_types::{H160, U256};
 use zeroize::Zeroizing;
 
 use citrate_training_coordinator::pq_userop::{
-    commit_intent_call, format_address, parse_address, parse_signer_list, payout_calldata,
-    register_cluster_call, send_call, CallPlan, HttpRpc, PayoutCall, Rpc, SendOptions, SignerPair,
+    check_dedicated_user, commit_intent_call, effective_uid_from_status, format_address,
+    parse_address, parse_signer_list, payout_calldata, register_cluster_call, send_call, CallPlan,
+    HttpRpc, PayoutCall, Rpc, SendOptions, SignerPair, DEFAULT_MAX_SELF_PAID_GAS,
 };
 
 fn args() -> anyhow::Result<(String, BTreeMap<String, String>, bool, bool)> {
@@ -77,6 +79,11 @@ fn uint(m: &BTreeMap<String, String>, k: &str) -> anyhow::Result<U256> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
+    // Never as root (the env seeds are readable in /proc/<pid>/environ by root and the same uid).
+    let status = std::fs::read_to_string("/proc/self/status").context("/proc/self/status")?;
+    let euid = effective_uid_from_status(&status)
+        .ok_or_else(|| anyhow!("no Uid line in /proc/self/status"))?;
+    check_dedicated_user(euid).map_err(|e| anyhow!(e))?;
     // Take every secret before anything else runs.
     let (cmd, m, send, plaintext) = args()?;
     let signer_ids = parse_signer_list(need(&m, "signers")?).map_err(|e| anyhow!(e))?;
@@ -164,6 +171,13 @@ async fn main() -> anyhow::Result<()> {
         value,
         data,
         creation_factory_data,
+        expected_paymaster: match m.get("paymaster-address") {
+            Some(a) => Some(
+                parse_address(a)
+                    .ok_or_else(|| anyhow!("--paymaster-address is not 0x + 40 hex"))?,
+            ),
+            None => None,
+        },
     };
     let node = HttpRpc::new(need(&m, "rpc")?, None, plaintext).map_err(|e| anyhow!(e))?;
     let bundler = HttpRpc::new(need(&m, "bundler")?, api_key, plaintext).map_err(|e| anyhow!(e))?;
@@ -199,6 +213,10 @@ async fn main() -> anyhow::Result<()> {
             unsimulated_call_gas: match m.get("unsimulated-call-gas") {
                 Some(v) => Some(v.parse().context("--unsimulated-call-gas")?),
                 None => None,
+            },
+            max_self_paid_gas: match m.get("max-self-paid-gas") {
+                Some(v) => v.parse().context("--max-self-paid-gas")?,
+                None => DEFAULT_MAX_SELF_PAID_GAS,
             },
         },
     )

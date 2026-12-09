@@ -13,11 +13,12 @@ useDefault = true
 # G-16 (2026-12-09): libcrux-ml-dsa =0.0.12 brings a second libcrux-secrets (0.0.8 next to 0.0.6),
 # so Cargo.lock now names both with their versions ("libcrux-secrets 0.0.8", "libcrux-sha3 0.0.12");
 # gitleaks' match then ends at the space before the second crate's version, so the match may end
-# with that space or the closing quote; the allowed text is still only two lowercase crate names.
+# with that space or the closing quote; the second name must itself be a libcrux-* crate
+# (REVIEWER-C2 on #80), so the allowed text is only two libcrux crate names.
 [[allowlists]]
 description = "Cargo.lock: the crate name libcrux-secrets in a dependency list is not a secret"
 targetRules = ["generic-api-key"]
 condition = "AND"
 paths = ['''(^|/)Cargo\.lock$''']
 regexTarget = "match"
-regexes = ['''^libcrux-secrets( [0-9]+\.[0-9]+\.[0-9]+)?",\s*"[a-z0-9_-]+("| )$''']
+regexes = ['''^libcrux-secrets( [0-9]+\.[0-9]+\.[0-9]+)?",\s*"libcrux-[a-z0-9_-]+("| )$''']

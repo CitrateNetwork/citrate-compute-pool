@@ -322,6 +322,15 @@ sent by `citrate-fl-pq-send` (training-coordinator) through the bundler:
   pays its own gas.
 - **Transport:** TLS 1.3 offering only X25519MLKEM768 (the workspace `pq-tls` policy); plain http
   only for a loopback devnet with `--allow-plaintext-local`.
+- **Dedicated user (enforced):** the signer seeds sit in the process environment, readable through
+  `/proc/<pid>/environ` by root and by the same uid. The binary refuses to run as root; run it as
+  its own system user (e.g. `useradd --system --no-create-home citrate-fl-send`) that owns
+  `fl-pq.env` (0600) and runs nothing else, from a systemd unit with `User=citrate-fl-send`,
+  `NoNewPrivileges=yes`, `ProtectProc=invisible`, `PrivateTmp=yes`.
+- **Paymaster pin:** `--paymaster-address <book Tok1bVerifyingPaymaster>` is required with
+  `--paymaster`; the tool refuses a sponsor answer that names any other paymaster.
+- **Self-paid gas cap:** without a paymaster the account pays; the tool refuses when verification +
+  call + pre-verification gas exceeds `--max-self-paid-gas` (default 4,000,000).
 - Dry run unless `--send` (simulates from the account, estimates, asks for no sponsorship, signs
   nothing).
 - **Known node gap (2026-12-09, reported to the lead):** Citrate nodes apply EIP-3607 to `eth_call` /
@@ -333,7 +342,8 @@ sent by `citrate-fl-pq-send` (training-coordinator) through the bundler:
 op run --env-file /etc/citrate-fl-coordinator/fl-pq.env -- \
   /opt/citrate-fl/bin/citrate-fl-pq-send register \
     --rpc https://rpc.citrate.ai --bundler https://bundler.citrate.ai/rpc \
-    --paymaster https://bundler.citrate.ai/paymaster --creation-file /etc/citrate-fl-coordinator/committer.factoryData \
+    --paymaster https://bundler.citrate.ai/paymaster --paymaster-address <book Tok1bVerifyingPaymaster> \
+    --creation-file /etc/citrate-fl-coordinator/committer.factoryData \
     --chain-id 40204 --entry-point <book EntryPoint> --account <book role:FLCommitter> --signers 0,1,2 \
     --ledger <book FederatedRoundLedger> --salt-label citrate-public-round/1 --rules 3,4,8,32768,-32768,1,1,3600
 # then the same with --send after the owner's go
