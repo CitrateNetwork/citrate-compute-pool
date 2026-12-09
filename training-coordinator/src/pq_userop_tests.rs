@@ -258,7 +258,7 @@ fn run(s: &std::sync::Arc<Script>, paymaster: bool, p: &CallPlan, send: bool) ->
         if paymaster { Some(&pm as &dyn Rpc) } else { None },
         p,
         &signers(),
-        SendOptions { send, receipt_poll_ms: 1, receipt_timeout_ms: 2_000 },
+        SendOptions { send, receipt_poll_ms: 1, receipt_timeout_ms: 2_000, unsimulated_call_gas: None },
     ))
 }
 
@@ -400,4 +400,43 @@ fn ml_dsa_keygen_matches_acvp_tc26() {
     let pair = SignerPair::from_seeds(0, &xi, &[5u8; 32]).unwrap();
     assert_eq!(hex::encode(&pair.public_key()[..16]), "36db0b5dce98bd190cb139e80b71b49c");
     assert_eq!(hex::encode(pair.pq_public_key_hash()), "65e76553456f2ea9a44b190ecfa22c2bc317ca2c1112a4b33b9100b990e29176");
+}
+
+/// A node that applies EIP-3607 to eth_call / eth_estimateGas (Citrate today) cannot simulate a
+/// call FROM the account. Without an explicit opt-in the tool refuses, naming the cause; with
+/// `unsimulated_call_gas` it skips only that pre-simulation and uses the given call gas.
+#[test]
+fn a_node_refusing_contract_callers_needs_an_explicit_opt_in() {
+    let reject = "execution reverted: revm execution failed: Transaction(RejectCallerWithCode)";
+    let s = std::sync::Arc::new(Script::default());
+    s.on("node", "eth_chainId", Ok(json!("0x9d0c")));
+    s.on("node", "eth_getCode", Ok(json!("0x3d3d")));
+    s.on("node", "eth_call", Err(reject.into()));
+    let e = run(&s, true, &plan(0), true).expect_err("refused");
+    assert!(e.contains("EIP-3607"), "{e}");
+    assert!(s.params("bundler", "eth_sendUserOperation").is_empty());
+
+    let s = scripted(true, true);
+    // First eth_call (simulation) is refused by the node; getNonce still answers.
+    s.answers.lock().unwrap().retain(|(e, m, _)| !(e == "node" && (m == "eth_call" || m == "eth_estimateGas")));
+    s.on("node", "eth_call", Err(reject.into()));
+    s.on("node", "eth_call", Ok(json!(word_hex(3))));
+    s.on("node", "eth_estimateGas", Err(reject.into()));
+    let node = (s.clone(), "node");
+    let bundler = (s.clone(), "bundler");
+    let pm = (s.clone(), "paymaster");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let out = rt
+        .block_on(send_call(
+            &node,
+            &bundler,
+            Some(&pm as &dyn Rpc),
+            &plan(0),
+            &signers(),
+            SendOptions { send: true, receipt_poll_ms: 1, receipt_timeout_ms: 2_000, unsimulated_call_gas: Some(400_000) },
+        ))
+        .expect("sent with the opt-in");
+    assert_eq!(out.success, Some(true));
+    assert!(!out.simulated);
+    assert!(out.call_gas >= U256::from(400_000u64));
 }
