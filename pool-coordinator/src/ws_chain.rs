@@ -70,17 +70,37 @@ impl WsChainSubscriber {
     /// mpsc; when the connection closes, the task sends a final
     /// error + drops the sender (stream closes).
     pub async fn connect(self) -> Result<EventStream, CoordinatorError> {
+        // SEC6-05 / P-TLS: a wss:// dial uses the workspace's one TLS policy (aws-lc-rs,
+        // TLS 1.3 only, X25519MLKEM768 first; public chain events, so PreferHybrid), never
+        // tokio-tungstenite's own `ClientConfig::builder()`, which takes the process default
+        // provider and has none here (ring and aws-lc-rs are both compiled in).
+        let tls = citrate_pq_tls::client_config(citrate_pq_tls::KxPolicy::PreferHybrid)
+            .map_err(|e| CoordinatorError::Chain(format!("ws tls config: {}", e)))?;
+        self.connect_with_tls(tls).await
+    }
+
+    /// [`connect`](Self::connect) over `tls` for a `wss://` URL (a `ws://` URL ignores it).
+    /// Tests pass a config from `citrate_pq_tls::client_config_with_roots` to trust a loopback
+    /// certificate; production always comes through [`connect`](Self::connect).
+    pub async fn connect_with_tls(
+        self,
+        tls: rustls::ClientConfig,
+    ) -> Result<EventStream, CoordinatorError> {
         // FWA-C8-01: the ws event-subscription leg feeds ComputeRequested
         // events into the dispatch loop — a plaintext remote ws:// is the
         // same MITM-able chain-truth vector as the RPC leg. Refuse
         // fail-closed before dialing. wss any-host / ws loopback-only.
         crate::outbound::validate_outbound_ws_url(&self.rpc_ws_url)
             .map_err(|e| CoordinatorError::Chain(format!("CITRATE_POOL_WS_URL: {}", e)))?;
-        let (ws_stream, _response) = tokio_tungstenite::connect_async(&self.rpc_ws_url)
-            .await
-            .map_err(|e| {
-                CoordinatorError::Chain(format!("ws connect {}: {}", self.rpc_ws_url, e))
-            })?;
+        let connector = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(tls));
+        let (ws_stream, _response) = tokio_tungstenite::connect_async_tls_with_config(
+            &self.rpc_ws_url,
+            None,
+            false,
+            Some(connector),
+        )
+        .await
+        .map_err(|e| CoordinatorError::Chain(format!("ws connect {}: {}", self.rpc_ws_url, e)))?;
 
         let (mut write, mut read) = ws_stream.split();
 
