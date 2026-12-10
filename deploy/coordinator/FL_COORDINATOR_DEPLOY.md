@@ -255,6 +255,35 @@ The binary refuses to boot when:
 - the chain id is missing or malformed;
 - the round file has a placeholder value.
 
+## 4a. The catalogue's ML-DSA-65 key (hybrid catalogue signing, lead decision 2026-12-09)
+
+The round catalogue and the round detail are signed by TWO keys over the same body: the
+operator's secp256k1 key (`sig`, above) and the catalogue's ML-DSA-65 key (`sigMldsa65`, FIPS 204
+context `citrate-fl-catalogue/v1`). Citrate Core requires both, against the network profile's
+`flCoordinator.operatorAddress` and the pinned `flCoordinator.operatorMldsaPub`; a list with only
+the classical half is refused. The coordinator refuses to sign with the classical key alone.
+
+The ML-DSA-65 key is made **once, on the FL host**, never in 1Password, and is never a PQAccount's
+signer (CUTOVER CUT-187: `op.fl_coordinator_operator*` are `role:FLCoordinator`'s UserOp keys, not
+this):
+
+```bash
+sudo -u <coordinator service user> /opt/citrate-fl/bin/citrate-training-coordinator pq-keygen \
+  --out /etc/citrate-fl-coordinator/catalogue-mldsa65.seed
+# prints only OPERATOR_MLDSA_PUB=0x... (1952 bytes) and OPERATOR_MLDSA_PUB_KECCAK=0x...
+# the file is new (never overwritten), 0400, owned by that user; back it up only to the owner's
+# offline media if wanted (losing it = a new key + a new profile pin = an app release)
+```
+
+Then:
+- unit environment: `CITRATE_COORDINATOR_CATALOGUE_MLDSA_SEED_FILE=/etc/citrate-fl-coordinator/catalogue-mldsa65.seed`
+  and `CITRATE_COORDINATOR_OPERATOR_MLDSA_PUB_KECCAK=<the printed keccak>` (public); the
+  coordinator refuses to start when the file is missing, not owner-only, not owned by its user, or
+  does not match the keccak;
+- the printed `OPERATOR_MLDSA_PUB` goes into the core network profile as
+  `flCoordinator.operatorMldsaPub` (CUTOVER row; a core release carries it). Rotation = a new key,
+  a new profile pin and an app release.
+
 ## 4b. The FRL commit key and its two sends
 
 The coordinator never signs a chain transaction: `citrate-fl-round intent` prints an unsigned

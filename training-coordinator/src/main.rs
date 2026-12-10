@@ -51,6 +51,16 @@
 //! - `CITRATE_COORDINATOR_OPERATOR_ADDRESS` — the address the key must have.
 //!   All three are required when the catalogue is on; there is no unsigned
 //!   catalogue and no raw-key fallback.
+//! - `CITRATE_COORDINATOR_CATALOGUE_MLDSA_SEED_FILE` — the catalogue's ML-DSA-65
+//!   seed (made once on the FL host by `citrate-training-coordinator pq-keygen
+//!   --out FILE`; 0400, owned by the service user, never in 1Password), and
+//!   `CITRATE_COORDINATOR_OPERATOR_MLDSA_PUB_KECCAK` — keccak256 of its public
+//!   key, which must match. Both are required with the catalogue: every list is
+//!   signed by BOTH keys (hybrid), never by the classical key alone.
+//!
+//! `citrate-training-coordinator pq-keygen --out FILE` writes a new catalogue
+//! seed (refusing an existing file) and prints only the public key (0x hex, for
+//! the network profile's `flCoordinator.operatorMldsaPub`) and its keccak256.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -61,6 +71,23 @@ use citrate_training_coordinator::state::Policy;
 use citrate_training_coordinator::store::Store;
 
 fn main() -> anyhow::Result<()> {
+    // `pq-keygen --out FILE`: the catalogue's ML-DSA-65 key, made once on the FL host.
+    let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("pq-keygen") {
+        let out = match (argv.get(2).map(String::as_str), argv.get(3), argv.len()) {
+            (Some("--out"), Some(p), 4) => p.clone(),
+            _ => anyhow::bail!("usage: citrate-training-coordinator pq-keygen --out FILE"),
+        };
+        let pk =
+            citrate_training_coordinator::fl_catalog::catalogue_keygen(std::path::Path::new(&out))
+                .map_err(|e| anyhow::anyhow!(e))?;
+        println!("OPERATOR_MLDSA_PUB=0x{}", hex::encode(&pk));
+        println!(
+            "OPERATOR_MLDSA_PUB_KECCAK=0x{}",
+            hex::encode(citrate_training_worker::fl::keccak(&[&pk]))
+        );
+        return Ok(());
+    }
     // L8-WP25: under `op run` the operator key arrives in the environment. Take it and remove it
     // before the async runtime starts any thread, so no other thread can read the environment
     // while it changes and nothing started later inherits the key.
@@ -258,6 +285,13 @@ fn catalog_from_env(
         }
     }
     .map_err(|e| anyhow::anyhow!("operator key: {e}"))?;
+    // Hybrid only: the catalogue's ML-DSA-65 key is required beside the classical one.
+    let mldsa = fl_catalog::CatalogueMldsaKey::load(
+        std::path::Path::new(&need("CITRATE_COORDINATOR_CATALOGUE_MLDSA_SEED_FILE")?),
+        &need("CITRATE_COORDINATOR_OPERATOR_MLDSA_PUB_KECCAK")?,
+    )
+    .map_err(|e| anyhow::anyhow!("catalogue ML-DSA-65 key: {e}"))?;
+    let signer = signer.with_catalogue_key(mldsa);
     let metas = fl_catalog::load_round_file(std::path::Path::new(&rounds_file))
         .map_err(|e| anyhow::anyhow!("{rounds_file}: {e}"))?;
     let catalog = fl_catalog::Catalog::build(&metas, &coord.snapshot())
