@@ -463,9 +463,10 @@ pub fn mldsa65_verify_ctx(pk: &[u8], ctx: &[u8], digest: &B32, sig: &[u8]) -> bo
 }
 
 /// The catalogue's ML-DSA-65 key: a 32-byte FIPS 204 seed generated once on the FL host
-/// ([`catalogue_keygen`]), held zeroizing; the expanded key exists only during one signature.
+/// ([`catalogue_keygen`]), held zeroizing on the heap (a move copies only the pointer, so no
+/// unzeroed copy is left behind); the expanded key exists only during one signature.
 pub struct CatalogueMldsaKey {
-    seed: zeroize::Zeroizing<[u8; 32]>,
+    seed: Box<zeroize::Zeroizing<[u8; 32]>>,
     pk: Vec<u8>,
 }
 
@@ -475,16 +476,40 @@ impl std::fmt::Debug for CatalogueMldsaKey {
     }
 }
 
+/// A zeroed, heap-held seed buffer for a secret to be written into in place.
+fn zero_seed() -> Box<zeroize::Zeroizing<[u8; 32]>> {
+    Box::new(zeroize::Zeroizing::new([0u8; 32]))
+}
+
 fn mldsa_expand(seed: &[u8; 32]) -> (zeroize::Zeroizing<[u8; 4032]>, [u8; MLDSA65_PK_LEN]) {
     let mut sk = zeroize::Zeroizing::new([0u8; 4032]);
     let mut pk = [0u8; MLDSA65_PK_LEN];
+    // libcrux-ml-dsa 0.0.12 takes the key-generation randomness by value; that one argument copy
+    // is the API's and is outside this crate's reach.
     libcrux_ml_dsa::ml_dsa_65::portable::generate_key_pair_mut(*seed, &mut sk, &mut pk);
     (sk, pk)
 }
 
+/// The `pq-keygen` seed file line (64 lowercase hex characters and `\n`), encoded straight into a
+/// zeroizing heap buffer: no plain `String` temporary holds the seed.
+pub fn seed_file_line(seed: &[u8; 32]) -> Box<zeroize::Zeroizing<[u8; 65]>> {
+    let mut line = Box::new(zeroize::Zeroizing::new([0u8; 65]));
+    // 32 bytes always fit 64 hex characters, so this cannot fail.
+    let _ = hex::encode_to_slice(seed, &mut line[..64]);
+    line[64] = b'\n';
+    line
+}
+
 impl CatalogueMldsaKey {
-    pub fn from_seed(seed: [u8; 32]) -> Result<Self, String> {
-        let seed = zeroize::Zeroizing::new(seed);
+    /// From a borrowed seed: the caller keeps (and zeroizes) its own; the key copies it once into
+    /// its own zeroizing heap buffer.
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, String> {
+        let mut own = zero_seed();
+        own.copy_from_slice(seed);
+        Self::from_owned_seed(own)
+    }
+
+    fn from_owned_seed(seed: Box<zeroize::Zeroizing<[u8; 32]>>) -> Result<Self, String> {
         if seed.iter().all(|b| *b == 0) {
             return Err("an all-zero catalogue seed is refused".into());
         }
@@ -495,9 +520,10 @@ impl CatalogueMldsaKey {
         })
     }
 
-    /// Load the seed file: a regular file (O_NOFOLLOW), owned by this process's user, mode
-    /// 0400/0600, 64 hex characters; its public key must hash to `declared_keccak` (0x hex),
-    /// so a wrong file on the host refuses the boot.
+    /// Load the seed file: a regular file, not a symlink (lstat, open, then fstat with a dev/inode
+    /// compare, so a path swapped in between is refused too), owned by this process's user, mode
+    /// 0400/0600, 64 hex characters; its public key must hash to `declared_keccak` (0x hex), so a
+    /// wrong file on the host refuses the boot.
     pub fn load(path: &Path, declared_keccak: &str) -> Result<Self, String> {
         use std::io::Read;
         use std::os::unix::fs::MetadataExt;
@@ -536,11 +562,11 @@ impl CatalogueMldsaKey {
             .map_err(|e| e.to_string())?;
         let text = std::str::from_utf8(&raw).map_err(|_| "the catalogue seed is not text")?;
         let t = text.trim_end_matches(['\n', '\r']);
-        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        if t.len() != 64 || hex::decode_to_slice(t, seed.as_mut()).is_err() {
+        let mut seed = zero_seed();
+        if t.len() != 64 || hex::decode_to_slice(t, &mut seed[..]).is_err() {
             return Err("the catalogue seed file must hold exactly 64 hex characters".into());
         }
-        let key = Self::from_seed(*seed)?;
+        let key = Self::from_owned_seed(seed)?;
         let want = declared_keccak.trim().to_ascii_lowercase();
         if hex0x(&key.public_key_keccak()) != want {
             return Err("the catalogue key is not the declared one (CITRATE_COORDINATOR_OPERATOR_MLDSA_PUB_KECCAK)".into());
@@ -606,9 +632,9 @@ fn effective_uid() -> u32 {
 pub fn catalogue_keygen(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut());
-    let key = CatalogueMldsaKey::from_seed(*seed)?;
+    let mut seed = zero_seed();
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut seed[..]);
+    let key = CatalogueMldsaKey::from_seed(&seed)?;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true) // O_CREAT|O_EXCL: never follows or replaces anything at `path`
@@ -621,8 +647,8 @@ pub fn catalogue_keygen(path: &Path) -> Result<Vec<u8>, String> {
                 e.kind()
             )
         })?;
-    let text = zeroize::Zeroizing::new(format!("{}\n", hex::encode(*seed)));
-    f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    let line = seed_file_line(&seed);
+    f.write_all(&line[..]).map_err(|e| e.to_string())?;
     f.sync_all().map_err(|e| e.to_string())?;
     Ok(key.public_key().to_vec())
 }
