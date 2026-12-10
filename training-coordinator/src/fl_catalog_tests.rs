@@ -200,7 +200,7 @@ fn cold_app(name: &str) -> (Shared, B32, RoundCatalogEntry, PathBuf) {
     let signer = Arc::new(
         OperatorSigner::new(w, addr)
             .expect("signer")
-            .with_catalogue_key(CatalogueMldsaKey::from_seed([0x71u8; 32]).expect("key")),
+            .with_catalogue_key(CatalogueMldsaKey::from_seed(&[0x71u8; 32]).expect("key")),
     );
     let rounds = dir.join("rounds");
     let key = cfg.round_id(7);
@@ -584,7 +584,7 @@ fn the_signer_must_be_the_declared_operator() {
     assert!(OperatorSigner::new(w.clone(), H160::repeat_byte(9)).is_err());
     let s = OperatorSigner::new(w, addr)
         .expect("signer")
-        .with_catalogue_key(CatalogueMldsaKey::from_seed([0x72u8; 32]).expect("key"));
+        .with_catalogue_key(CatalogueMldsaKey::from_seed(&[0x72u8; 32]).expect("key"));
     let env = s.sign(serde_json::json!({"v": 1, "rounds": []})).expect("sign");
     let sig = env["sig"].as_str().expect("sig");
     assert_eq!(sig.len(), 2 + 130);
