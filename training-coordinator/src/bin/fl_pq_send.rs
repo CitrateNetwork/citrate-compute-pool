@@ -5,7 +5,8 @@
 //! block-0 paymaster. Dry run unless `--send`.
 //!
 //! ```text
-//! op run --env-file fl-pq.env -- citrate-fl-pq-send <cmd> \
+//! (as user citrate-fl-commit or citrate-fl-coord, from its systemd unit; deploy doc 4c)
+//! op run --env-file fl-pq-<committer|coordinator>.env -- env -u OP_SERVICE_ACCOUNT_TOKEN citrate-fl-pq-send <cmd> \
 //!   --rpc https://rpc.citrate.ai --bundler https://bundler.citrate.ai/rpc \
 //!   [--paymaster https://bundler.citrate.ai/paymaster --paymaster-address 0x<book paymaster> \
 //!    --creation-file committer.factoryData] [--max-self-paid-gas N] \
@@ -18,7 +19,8 @@
 //!   withdraw    --market 0x...
 //! ```
 //!
-//! Secrets (references in fl-pq.env, by 1Password item ID; `op run` resolves them):
+//! Secrets (references in fl-pq-committer.env / fl-pq-coordinator.env, one file per account, by
+//! 1Password item ID from vault citrate-soak-fl; `op run` resolves them):
 //! `FL_PQ_SIGNER_<i>_MLDSA65_SEED`, `FL_PQ_SIGNER_<i>_SECP256K1_SEED` for each `--signers` index,
 //! and `BUNDLER_API_KEY` (the gate's bk_ key). Each is removed from the environment on read.
 //!
