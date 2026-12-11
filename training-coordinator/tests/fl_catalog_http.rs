@@ -38,7 +38,7 @@ fn operator() -> OperatorSigner {
     let a = w.address();
     OperatorSigner::new(w, a)
         .expect("operator")
-        .with_catalogue_key(CatalogueMldsaKey::from_seed(CAT_SEED).expect("catalogue key"))
+        .with_catalogue_key(CatalogueMldsaKey::from_seed(&CAT_SEED).expect("catalogue key"))
 }
 
 /// Test catalogue ML-DSA-65 seed (fixed pattern, test only).
@@ -368,7 +368,7 @@ async fn catalog_signed_by_operator_key() {
     assert_eq!(mine["configHash"], hex0x(&e.cfg.config_hash()));
     assert_eq!(recover_envelope(&v), Ok(op));
     // Hybrid: the served list carries both halves and both verify (lead 2026-12-09).
-    let cat = CatalogueMldsaKey::from_seed(CAT_SEED).expect("catalogue key");
+    let cat = CatalogueMldsaKey::from_seed(&CAT_SEED).expect("catalogue key");
     assert_eq!(verify_envelope_hybrid(&v, op, cat.public_key()), Ok(()));
 
     // Tampering with any entry breaks the signature.
