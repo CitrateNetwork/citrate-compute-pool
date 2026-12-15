@@ -44,6 +44,10 @@ impl EventStream {
     }
 }
 
+/// Key exchange for the `wss://` chain-event dial: X25519MLKEM768 only. A server that offers
+/// no hybrid group fails the handshake; the dial never falls back to a classical key exchange.
+pub const WS_CHAIN_KX: citrate_pq_tls::KxPolicy = citrate_pq_tls::KxPolicy::HybridOnly;
+
 /// WebSocket-backed event subscription.
 ///
 /// Construct via `connect`, then `.stream()` yields an EventStream.
@@ -70,17 +74,43 @@ impl WsChainSubscriber {
     /// mpsc; when the connection closes, the task sends a final
     /// error + drops the sender (stream closes).
     pub async fn connect(self) -> Result<EventStream, CoordinatorError> {
+        // SEC6-05 / P-TLS: a wss:// dial uses the workspace's one TLS policy (aws-lc-rs,
+        // TLS 1.3 only, key exchange [`WS_CHAIN_KX`]) over the webpki roots, never
+        // tokio-tungstenite's own `ClientConfig::builder()`, which takes the process default
+        // provider and has none here (ring and aws-lc-rs are both compiled in).
+        let tls = citrate_pq_tls::client_config(WS_CHAIN_KX)
+            .map_err(|e| CoordinatorError::Chain(format!("ws tls config: {}", e)))?;
+        self.dial(tls).await
+    }
+
+    /// [`connect`](Self::connect) trusting only `roots` for a `wss://` URL (a `ws://` URL
+    /// ignores them). The key exchange is still [`WS_CHAIN_KX`], never the caller's choice, so
+    /// a test that trusts a loopback certificate exercises the production policy.
+    pub async fn connect_with_roots(
+        self,
+        roots: rustls::RootCertStore,
+    ) -> Result<EventStream, CoordinatorError> {
+        let tls = citrate_pq_tls::client_config_with_roots(WS_CHAIN_KX, roots)
+            .map_err(|e| CoordinatorError::Chain(format!("ws tls config: {}", e)))?;
+        self.dial(tls).await
+    }
+
+    async fn dial(self, tls: rustls::ClientConfig) -> Result<EventStream, CoordinatorError> {
         // FWA-C8-01: the ws event-subscription leg feeds ComputeRequested
         // events into the dispatch loop — a plaintext remote ws:// is the
         // same MITM-able chain-truth vector as the RPC leg. Refuse
         // fail-closed before dialing. wss any-host / ws loopback-only.
         crate::outbound::validate_outbound_ws_url(&self.rpc_ws_url)
             .map_err(|e| CoordinatorError::Chain(format!("CITRATE_POOL_WS_URL: {}", e)))?;
-        let (ws_stream, _response) = tokio_tungstenite::connect_async(&self.rpc_ws_url)
-            .await
-            .map_err(|e| {
-                CoordinatorError::Chain(format!("ws connect {}: {}", self.rpc_ws_url, e))
-            })?;
+        let connector = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(tls));
+        let (ws_stream, _response) = tokio_tungstenite::connect_async_tls_with_config(
+            &self.rpc_ws_url,
+            None,
+            false,
+            Some(connector),
+        )
+        .await
+        .map_err(|e| CoordinatorError::Chain(format!("ws connect {}: {}", self.rpc_ws_url, e)))?;
 
         let (mut write, mut read) = ws_stream.split();
 
