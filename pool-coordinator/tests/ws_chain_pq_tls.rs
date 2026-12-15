@@ -145,7 +145,10 @@ async fn characterize_the_old_default_dial_has_no_provider() {
     })
     .await;
     match old {
-        Err(e) => assert!(e.is_panic(), "the old dial task failed without a panic: {e}"),
+        Err(e) => assert!(
+            e.is_panic(),
+            "the old dial task failed without a panic: {e}"
+        ),
         Ok(r) => panic!("the old dial built a config without a provider: {r:?}"),
     }
     let group = tokio::time::timeout(std::time::Duration::from_secs(2), seen)
