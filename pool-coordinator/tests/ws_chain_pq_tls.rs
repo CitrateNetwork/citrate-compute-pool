@@ -1,15 +1,15 @@
 //! SEC6-05 / P-TLS: the coordinator's chain-event WebSocket (`ws_chain`) dials `wss://` with the
-//! workspace TLS policy (aws-lc-rs, TLS 1.3, X25519MLKEM768 first), like every reqwest client in
-//! this workspace. Before this, the dial went through tokio-tungstenite's own
+//! workspace TLS policy (aws-lc-rs, TLS 1.3, X25519MLKEM768 only), like every member-data
+//! client in this workspace: a server that offers only classical key exchange is refused, never
+//! dialed classically. Before this, the dial went through tokio-tungstenite's own
 //! `ClientConfig::builder()`, which needs a process-default provider; this binary compiles both
-//! ring and aws-lc-rs and installs none, so a `wss://` URL could not be dialed at all, and with a
-//! ring default it would have been classical. Loopback server, throwaway self-signed certificate
-//! (test fixtures only).
+//! ring and aws-lc-rs and installs none, so a `wss://` URL could not be dialed at all. Loopback
+//! server, throwaway self-signed certificate (test fixtures only).
 
 use std::sync::Arc;
 
-use citrate_pool_coordinator::ws_chain::WsChainSubscriber;
-use citrate_pq_tls::{client_config_with_roots, KxPolicy};
+use citrate_pool_coordinator::ws_chain::{WsChainSubscriber, WS_CHAIN_KX};
+use citrate_pq_tls::KxPolicy;
 use ethereum_types::H160;
 use futures_util::{SinkExt, StreamExt};
 use rustls::crypto::{aws_lc_rs, CryptoProvider, SupportedKxGroup};
@@ -85,9 +85,8 @@ fn hybrid() -> &'static dyn SupportedKxGroup {
 #[tokio::test]
 async fn ws_chain_dials_wss_with_the_hybrid_group() {
     let (url, roots, seen) = serve_wss_once(vec![hybrid()]).await;
-    let tls = client_config_with_roots(KxPolicy::PreferHybrid, roots).expect("config");
     let stream = WsChainSubscriber::new(url, H160::zero())
-        .connect_with_tls(tls)
+        .connect_with_roots(roots)
         .await;
     assert!(stream.is_ok(), "wss dial failed: {:?}", stream.err());
     assert_eq!(
@@ -97,32 +96,59 @@ async fn ws_chain_dials_wss_with_the_hybrid_group() {
 }
 
 #[tokio::test]
-async fn ws_chain_falls_back_to_x25519_for_a_classical_only_server() {
-    let (url, roots, seen) = serve_wss_once(vec![aws_lc_rs::kx_group::X25519]).await;
-    let tls = client_config_with_roots(KxPolicy::PreferHybrid, roots).expect("config");
+async fn ws_chain_refuses_a_classical_only_server() {
+    let classical: Vec<&'static dyn SupportedKxGroup> = vec![
+        aws_lc_rs::kx_group::X25519,
+        aws_lc_rs::kx_group::SECP256R1,
+        aws_lc_rs::kx_group::SECP384R1,
+    ];
+    let (url, roots, seen) = serve_wss_once(classical).await;
     let stream = WsChainSubscriber::new(url, H160::zero())
-        .connect_with_tls(tls)
+        .connect_with_roots(roots)
         .await;
-    assert!(stream.is_ok(), "wss dial failed: {:?}", stream.err());
-    assert_eq!(seen.await.expect("server"), Some(NamedGroup::X25519));
+    assert!(
+        stream.is_err(),
+        "a classical-only wss server was accepted (classical key exchange on the chain leg)"
+    );
+    assert_eq!(
+        seen.await.expect("server"),
+        None,
+        "the server completed a classical handshake"
+    );
+}
+
+#[test]
+fn ws_chain_key_exchange_is_hybrid_only() {
+    assert_eq!(WS_CHAIN_KX, KxPolicy::HybridOnly);
 }
 
 /// Characterization of the dial this replaces: tokio-tungstenite's default `wss://` path builds
-/// its config with `ClientConfig::builder()`, which has no provider to use in this binary, so it
-/// never reaches the server (it panics inside the task, or errors).
+/// its config with `ClientConfig::builder()`. Here that path is given the loopback certificate
+/// as a trusted root and a server that offers both the hybrid and a classical group, so the
+/// only thing missing is a process-default provider: this binary compiles ring and aws-lc-rs
+/// and installs neither, so building the config panics and the server is never reached.
 #[tokio::test]
-async fn characterize_the_old_default_dial_cannot_reach_the_server() {
-    let (url, _roots, seen) = serve_wss_once(vec![hybrid()]).await;
+async fn characterize_the_old_default_dial_has_no_provider() {
+    let (url, roots, seen) = serve_wss_once(vec![hybrid(), aws_lc_rs::kx_group::X25519]).await;
     let old = tokio::spawn(async move {
-        tokio_tungstenite::connect_async(url.as_str())
-            .await
-            .map(|_| ())
+        let cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_tungstenite::connect_async_tls_with_config(
+            url.as_str(),
+            None,
+            false,
+            Some(tokio_tungstenite::Connector::Rustls(Arc::new(cfg))),
+        )
+        .await
+        .map(|_| ())
     })
     .await;
-    let reached = matches!(old, Ok(Ok(())));
-    assert!(!reached, "the old default dial negotiated a session");
-    // The server saw either no connection or a failed handshake.
-    let group = tokio::time::timeout(std::time::Duration::from_secs(5), seen)
+    match old {
+        Err(e) => assert!(e.is_panic(), "the old dial task failed without a panic: {e}"),
+        Ok(r) => panic!("the old dial built a config without a provider: {r:?}"),
+    }
+    let group = tokio::time::timeout(std::time::Duration::from_secs(2), seen)
         .await
         .ok()
         .and_then(|r| r.ok())
