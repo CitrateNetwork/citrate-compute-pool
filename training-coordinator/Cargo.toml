@@ -20,6 +20,10 @@ path = "src/main.rs"
 name = "citrate-fl-round"
 path = "src/bin/fl_round.rs"
 
+[[bin]]
+name = "citrate-fl-pq-send"
+path = "src/bin/fl_pq_send.rs"
+
 [dependencies]
 # The worker crate owns the wallet + recoverable-signature primitives. Depending
 # on it rather than re-deriving them keeps one implementation of the thing that
@@ -56,6 +60,14 @@ citrate-pqc = { git = "https://github.com/CitrateNetwork/citrate-pqc", rev = "20
 # L8-WP20b: the terms link is checked with the same URL parser a browser uses, so the signed
 # host is the host a reader opens. Already in the lock (through reqwest), so no new package.
 url = "2"
+# G-16 (owner round 8 item 4): the FL coordinator's chain writes leave as ERC-4337 UserOps from
+# hybrid PQAccounts. ML-DSA-65 signing under the PQ account context, exactly the pin and features
+# of citrate-chain wallet-core and its 0x0123 precompile (portable, pure Rust; no drift row: third
+# party, pins kept equal by hand per ADR_PQ_ACCOUNTS 3.1). Hedged-signing randomness from rand's
+# OsRng, and the workspace TLS policy (X25519MLKEM768 only) for the bundler and sponsor dials.
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
+rand = { workspace = true }
+citrate-pq-tls = { path = "../pq-tls" }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

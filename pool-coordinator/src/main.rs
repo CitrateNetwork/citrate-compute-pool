@@ -107,7 +107,68 @@ impl SeenEvents {
 /// `Wallet::from_env` removes the secret from the environment, and
 /// `std::env::remove_var` is only sound while the process is single-threaded
 /// (PBA-L4-010).
+/// L9: `citrate-pool-coordinator keystore-reseal <in.json> <out.json>`: re-seal an operator
+/// keystore with AES-256-CTR (owner PQ standard). The passphrase is read from
+/// `CITRATE_POOL_KEYSTORE_PASSPHRASE` (removed from the environment) and is the same for the new
+/// file. The new file is created owner-only, never overwrites an existing one, and is read back
+/// (same address, AES-256) before success is reported. Nothing is signed or sent.
+fn keystore_reseal(args: &[String]) -> ExitCode {
+    let (Some(input), Some(output)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: citrate-pool-coordinator keystore-reseal <in.json> <out.json>");
+        return ExitCode::from(2);
+    };
+    let Ok(pass) = std::env::var("CITRATE_POOL_KEYSTORE_PASSPHRASE").map(zeroize::Zeroizing::new)
+    else {
+        eprintln!("set CITRATE_POOL_KEYSTORE_PASSPHRASE");
+        return ExitCode::from(2);
+    };
+    std::env::remove_var("CITRATE_POOL_KEYSTORE_PASSPHRASE");
+    let result = Wallet::from_keystore(input, &pass)
+        .and_then(|w| Ok((w.address(), w.to_keystore_aes256(&pass, 600_000)?)));
+    match result {
+        Ok((addr, json)) => {
+            use std::io::Write as _;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts
+                .open(output)
+                .and_then(|mut f| f.write_all(json.as_bytes()).and_then(|()| f.sync_all()))
+            {
+                Ok(()) => match Wallet::from_keystore(output, &pass) {
+                    // Read back before reporting success: same address, AES-256.
+                    Ok(back) if back.address() == addr && !back.legacy_aes128() => {
+                        println!("re-sealed {addr:?} with AES-256-CTR into {output}");
+                        ExitCode::SUCCESS
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(output);
+                        eprintln!("the re-sealed file did not read back; removed {output}");
+                        ExitCode::from(1)
+                    }
+                },
+                Err(e) => {
+                    eprintln!("could not write {output}: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("keystore-reseal: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("keystore-reseal") {
+        return keystore_reseal(&args[1..]);
+    }
     let wallet = Wallet::from_env();
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

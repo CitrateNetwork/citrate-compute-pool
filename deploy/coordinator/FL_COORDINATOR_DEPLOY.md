@@ -255,6 +255,35 @@ The binary refuses to boot when:
 - the chain id is missing or malformed;
 - the round file has a placeholder value.
 
+## 4a. The catalogue's ML-DSA-65 key (hybrid catalogue signing, lead decision 2026-12-09)
+
+The round catalogue and the round detail are signed by TWO keys over the same body: the
+operator's secp256k1 key (`sig`, above) and the catalogue's ML-DSA-65 key (`sigMldsa65`, FIPS 204
+context `citrate-fl-catalogue/v1`). Citrate Core requires both, against the network profile's
+`flCoordinator.operatorAddress` and the pinned `flCoordinator.operatorMldsaPub`; a list with only
+the classical half is refused. The coordinator refuses to sign with the classical key alone.
+
+The ML-DSA-65 key is made **once, on the FL host**, never in 1Password, and is never a PQAccount's
+signer (CUTOVER CUT-187: `op.fl_coordinator_operator*` are `role:FLCoordinator`'s UserOp keys, not
+this):
+
+```bash
+sudo -u <coordinator service user> /opt/citrate-fl/bin/citrate-training-coordinator pq-keygen \
+  --out /etc/citrate-fl-coordinator/catalogue-mldsa65.seed
+# prints only OPERATOR_MLDSA_PUB=0x... (1952 bytes) and OPERATOR_MLDSA_PUB_KECCAK=0x...
+# the file is new (never overwritten), 0400, owned by that user; back it up only to the owner's
+# offline media if wanted (losing it = a new key + a new profile pin = an app release)
+```
+
+Then:
+- unit environment: `CITRATE_COORDINATOR_CATALOGUE_MLDSA_SEED_FILE=/etc/citrate-fl-coordinator/catalogue-mldsa65.seed`
+  and `CITRATE_COORDINATOR_OPERATOR_MLDSA_PUB_KECCAK=<the printed keccak>` (public); the
+  coordinator refuses to start when the file is missing, not owner-only, not owned by its user, or
+  does not match the keccak;
+- the printed `OPERATOR_MLDSA_PUB` goes into the core network profile as
+  `flCoordinator.operatorMldsaPub` (CUTOVER row; a core release carries it). Rotation = a new key,
+  a new profile pin and an app release.
+
 ## 4b. The FRL commit key and its two sends
 
 The coordinator never signs a chain transaction: `citrate-fl-round intent` prints an unsigned
@@ -294,6 +323,138 @@ op run --env-file=/etc/citrate-fl-coordinator/frl.env -- \
 ```
 
 `PUBLIC_ROUND_1_DRAFT.md` has the exact call, its calldata and the cluster id it returns.
+
+## 4c. On the TOK1B chain: the sends leave from PQ accounts (owner round 8 item 4, CUTOVER G-16)
+
+The TOK1B chain (the soak and the final genesis) refuses the plain EOA transactions of section 4b:
+an EOA may only call the PQAccount factory or the EntryPoint, and it cannot hold SALT. The two FL
+keys become two block-0 hybrid PQAccounts from the ceremony kit, and every chain write is a UserOp
+sent by `citrate-fl-pq-send` (training-coordinator) through the bundler:
+
+| Role | Block-0 PQAccount | Calls (nothing else) |
+|---|---|---|
+| FRL committer | `role:FLCommitter` | `FederatedRoundLedger.registerCluster`, `commitRound` (value 0) |
+| FL coordinator | `role:FLCoordinator` | `WorkMarket.postPayout` (value = the offer's coordinator bond), `claimBond`, `withdraw` |
+
+- **Signature:** each signer is a hybrid pair: ML-DSA-65 (context `citrate-pq-account/v1/userop`)
+  AND its own secp256k1 EIP-191 co-signature over the userOpHash. The soak kit (citrate-pqc#31)
+  makes both FL accounts **1-of-1 hybrid** (one signer pair each, 3 hybrid guardians 2-of-3, 14 days,
+  unfunded at genesis), so every send uses `--signers 0`. Each ML-DSA signature is verified locally
+  before the op leaves. (The tool also handles M-of-N accounts; the kit does not use that for FL.)
+- **Secrets: two accounts, two users, two env files** (CUTOVER G-20). Each FL account runs as its
+  own system user, so the two signer pairs are separated per user, not just per process:
+
+  | Account | User | Reference file (op:// by item ID, vault `citrate-soak-fl`) | Unit |
+  |---|---|---|---|
+  | `role:FLCommitter` | `citrate-fl-commit` | `/etc/citrate-fl-commit/fl-pq-committer.env` (kit item `soak-fl-committer-signer`) | `citrate-fl-commit-send.service` |
+  | `role:FLCoordinator` | `citrate-fl-coord` | `/etc/citrate-fl-coord/fl-pq-coordinator.env` (kit item `soak-fl-coordinator-signer`) | `citrate-fl-coord-send.service` |
+
+  Both items have fields `ml_dsa_65_seed` / `secp256k1_seed` (cutover `op.frl_commit*` /
+  `op.fl_coordinator_operator*`). `op run` resolves them into `FL_PQ_SIGNER_0_MLDSA65_SEED` /
+  `FL_PQ_SIGNER_0_SECP256K1_SEED` and `BUNDLER_API_KEY`; the tool removes each from its environment
+  on read and zeroizes it. Examples: `fl-pq-committer.env.example`, `fl-pq-coordinator.env.example`.
+- **The 1Password token (how each user reaches `op`):**
+  - a **separate service account `citrate-fl-host-soak`**, **read-only on `citrate-soak-fl` and on
+    no other vault**. Never `sa-fl-coordinator` (the coordinator unit's account, section 4), and never
+    one account that can read both `citrate-soak-fl` and any other vault;
+  - its token is installed once per user, as `OP_SERVICE_ACCOUNT_TOKEN=...` in
+    `/etc/citrate-fl-commit/op-token.env` and `/etc/citrate-fl-coord/op-token.env`, each **mode 0600,
+    owned by that user**, written by the owner (`op read` of the token item piped over ssh into the
+    file, never on a command line);
+  - systemd loads it (`EnvironmentFile=`), never `sudo` or a login shell; `op run` drops it from the
+    child (`env -u OP_SERVICE_ACCOUNT_TOKEN`), so `citrate-fl-pq-send` never holds the token;
+  - residual: 1Password scopes a service account by vault, so both users' tokens can read both FL
+    items. A per-item split needs two vaults and two service accounts (owner option:
+    `citrate-soak-fl-commit` / `citrate-soak-fl-coord`); the per-user split above still keeps each
+    process to its own reference file.
+- **Key separation (CUTOVER CUT-187, lead decision 2026-12-09):** the FL coordinator PQAccount's
+  signer seeds (`op.fl_coordinator_operator*`) are used ONLY by `citrate-fl-pq-send` for the
+  coordinator's UserOps. They are never the round catalogue's signing key
+  (`CITRATE_COORDINATOR_OPERATOR_KEY` / `_KEYSTORE`, section 4) and never any other message key. The
+  catalogue key is a separate key: today the coordinator signs the catalogue with a secp256k1
+  EIP-191 key (`fl_catalog.rs`, verified by consumers against `flCoordinator.operatorAddress`). On
+  the TOK1B soak that signature is classical-only, a named PQ gap; the PQ catalogue key is a
+  separate ML-DSA-65 key generated once on the FL host (like the validator `pq-keygen`), with only
+  its public key published to the consumers. Until that ships, check the separation before the
+  first start: `cast call <role:FLCoordinator> 'signerCosigners()(address[])'` must not contain the
+  catalogue operator address, and the operator address must not be the PQAccount itself.
+- **Gas:** `--paymaster https://bundler.citrate.ai/paymaster --creation-file <account>.factoryData`
+  asks the block-0 verifying paymaster (citrate-bundler `sponsor/`, rules `fl-commit`,
+  `fl-post-payout` and `fl-coordinator-claims` in its DEPLOY.md); the creation file is the account's `createAccount` data from the ceremony book
+  (the sponsor's proof that it is a block-0-factory account). Without `--paymaster` the account
+  pays its own gas.
+- **Transport:** TLS 1.3 offering only X25519MLKEM768 (the workspace `pq-tls` policy); plain http
+  only for a loopback devnet with `--allow-plaintext-local`.
+- **Dedicated users (enforced):** the signer seeds sit in the process environment, readable through
+  `/proc/<pid>/environ` by root and by the same uid. The binary refuses to run as root; each account
+  runs as its own system user (`useradd --system --no-create-home citrate-fl-commit`, same for
+  `citrate-fl-coord`) that owns its directory, reference file and token file (0700 / 0600 / 0600) and
+  runs nothing else.
+- **Paymaster pin:** `--paymaster-address <book Tok1bVerifyingPaymaster>` is required with
+  `--paymaster`; the tool refuses a sponsor answer that names any other paymaster.
+- **Self-paid gas cap:** without a paymaster the account pays; the tool refuses when verification +
+  call + pre-verification gas exceeds `--max-self-paid-gas` (default 4,000,000).
+- Dry run unless `--send` (simulates from the account, estimates, asks for no sponsorship, signs
+  nothing).
+- **Known node gap (2026-12-09, reported to the lead):** Citrate nodes apply EIP-3607 to `eth_call` /
+  `eth_estimateGas` (a call FROM a contract is refused) and ignore `eth_call` state overrides. The
+  tool then refuses unless `--unsimulated-call-gas N` is given (skips only the account
+  pre-simulation), and the stock v0.7 bundler cannot simulate at all until the node RPC is fixed.
+
+One oneshot unit per account. The send's arguments are a NON-secret root-owned file
+(`/etc/citrate-fl-commit/send.args`, 0644: `SEND_ARGS=register --ledger ... --send`), so the owner
+changes what is sent without touching the token or the reference file:
+
+```ini
+# /etc/systemd/system/citrate-fl-commit-send.service  (citrate-fl-coord-send.service: same with
+# User=citrate-fl-coord, /etc/citrate-fl-coord/..., fl-pq-coordinator.env, --account <role:FLCoordinator>)
+[Unit]
+Description=FL committer UserOp send (role:FLCommitter)
+[Service]
+Type=oneshot
+User=citrate-fl-commit
+Group=citrate-fl-commit
+EnvironmentFile=/etc/citrate-fl-commit/op-token.env
+EnvironmentFile=/etc/citrate-fl-commit/send.args
+ExecStartPre=/opt/citrate-fl/bin/fl-op-scope-check citrate-soak-fl soak-fl-committer-signer
+ExecStart=/usr/bin/op run --env-file /etc/citrate-fl-commit/fl-pq-committer.env -- \
+  /usr/bin/env -u OP_SERVICE_ACCOUNT_TOKEN /opt/citrate-fl/bin/citrate-fl-pq-send $SEND_ARGS \
+  --rpc https://rpc.citrate.ai --bundler https://bundler.citrate.ai/rpc \
+  --paymaster https://bundler.citrate.ai/paymaster --paymaster-address <book Tok1bVerifyingPaymaster> \
+  --creation-file /etc/citrate-fl-commit/committer.factoryData \
+  --chain-id 40204 --entry-point <book EntryPoint> --account <book role:FLCommitter> --signers 0
+NoNewPrivileges=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/citrate-fl-commit
+```
+
+```bash
+# send.args examples (one line each; dry run first, then the same with --send after the owner's go)
+SEND_ARGS=register --ledger <book FederatedRoundLedger> --salt-label citrate-public-round/1 --rules 3,4,8,32768,-32768,1,1,3600
+SEND_ARGS=claim-bond --market <book WorkMarket> --offer <id>        # in /etc/citrate-fl-coord/send.args
+systemctl start citrate-fl-commit-send.service && journalctl -u citrate-fl-commit-send.service -n 40
+```
+
+**Pre-start scope check (`ExecStartPre`, `fl-op-scope-check <vault> <item>`, a 10-line script on
+the host):** with the unit's token it runs `op vault list --format json` and refuses unless the
+token sees exactly one vault, `citrate-soak-fl`; then the unit's own signer item must be visible in
+it. A token that sees any other vault (or none), or a missing item, stops the send before any seed
+is read:
+
+```bash
+#!/usr/bin/env bash
+# /opt/citrate-fl/bin/fl-op-scope-check <vault> <item-title>: refuse unless this token sees exactly <vault>
+set -euo pipefail
+v=$(op vault list --format json | python3 -c 'import json,sys; print(" ".join(sorted(x["name"] for x in json.load(sys.stdin))))')
+[ "$v" = "$1" ] || { echo "refusing: this token sees vaults [$v], not exactly [$1]" >&2; exit 1; }
+op item list --vault "$1" --format json | python3 -c 'import json,sys; t={x["title"] for x in json.load(sys.stdin)}; sys.exit(0 if sys.argv[1] in t else "refusing: item "+sys.argv[1]+" not visible")' "$2"
+```
+
+`frl-send.py` (section 4b) stays for r1007 only.
 
 ## 5. Health check
 
