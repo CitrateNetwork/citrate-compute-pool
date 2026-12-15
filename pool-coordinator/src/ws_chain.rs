@@ -44,8 +44,9 @@ impl EventStream {
     }
 }
 
-/// Key exchange for the `wss://` chain-event dial.
-pub const WS_CHAIN_KX: citrate_pq_tls::KxPolicy = citrate_pq_tls::KxPolicy::PreferHybrid;
+/// Key exchange for the `wss://` chain-event dial: X25519MLKEM768 only. A server that offers
+/// no hybrid group fails the handshake; the dial never falls back to a classical key exchange.
+pub const WS_CHAIN_KX: citrate_pq_tls::KxPolicy = citrate_pq_tls::KxPolicy::HybridOnly;
 
 /// WebSocket-backed event subscription.
 ///
