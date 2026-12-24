@@ -488,3 +488,99 @@ fn refuses_to_run_as_root() {
     assert_eq!(effective_uid_from_status("Name:\tx\nUid:\t1001\t1001\t1001\t1001\n"), Some(1001));
     assert_eq!(effective_uid_from_status("Name:\tx\n"), None);
 }
+
+// ---- transfer (a plain SALT send from a holder PQAccount) --------------------------------------
+
+const MEMBER: &str = "0x853cce4d7f3b9e014123f945f1cdc65d9095b542";
+
+#[test]
+fn transfer_call_is_a_plain_value_send() {
+    let (target, value, data) =
+        transfer_call(addr(ACCOUNT), addr(MEMBER), U256::from(10_000u64)).expect("a transfer");
+    assert_eq!(target, addr(MEMBER));
+    assert_eq!(value, U256::from(10_000u64));
+    assert!(data.is_empty(), "a transfer carries no calldata");
+}
+
+#[test]
+fn transfer_call_refuses_zero_value_the_zero_address_and_the_account_itself() {
+    let e = transfer_call(addr(ACCOUNT), addr(MEMBER), U256::zero()).unwrap_err();
+    assert!(e.contains("value"), "{e}");
+    let e = transfer_call(addr(ACCOUNT), H160::zero(), U256::one()).unwrap_err();
+    assert!(e.contains("zero address"), "{e}");
+    let e = transfer_call(addr(ACCOUNT), addr(ACCOUNT), U256::one()).unwrap_err();
+    assert!(e.contains("itself"), "{e}");
+}
+
+#[test]
+fn value_wei_parses_whole_decimal_wei_only() {
+    assert_eq!(
+        parse_value_wei("10000000000000000000000"),
+        Ok(U256::from_dec_str("10000000000000000000000").unwrap())
+    );
+    for bad in ["", "0x10", "1.5", "10 000", "-1", "1e22", "+5"] {
+        assert!(parse_value_wei(bad).is_err(), "{bad:?} must be refused");
+    }
+}
+
+#[test]
+fn sponsored_transfer_sends_execute_with_the_value_and_empty_data() {
+    let s = scripted(true, true);
+    let value = U256::from_dec_str("10000000000000000000000").unwrap();
+    let (target, v, data) = transfer_call(addr(ACCOUNT), addr(MEMBER), value).unwrap();
+    let p = CallPlan { target, value: v, data, ..plan(0) };
+    let out = run(&s, true, &p, true).expect("sent");
+    assert_eq!(out.success, Some(true));
+    // The account simulates the same plain send it will make: value set, no data.
+    let sim = &s.params("node", "eth_call")[0][0];
+    assert_eq!(sim["to"], json!(format_address(addr(MEMBER))));
+    assert_eq!(sim["value"], json!("0x21e19e0c9bab2400000"));
+    assert_eq!(sim["data"], json!("0x"));
+    let op = &s.params("bundler", "eth_sendUserOperation")[0][0];
+    let want = format!("0x{}", hex::encode(execute_calldata(addr(MEMBER), value, &[])));
+    assert_eq!(op["callData"], json!(want));
+    assert_eq!(op["paymaster"], json!(format_address(addr(PM))));
+}
+
+#[test]
+fn a_transfer_dry_run_asks_the_sponsor_for_a_stub_only() {
+    let s = scripted(true, true);
+    let (target, v, data) = transfer_call(addr(ACCOUNT), addr(MEMBER), U256::one()).unwrap();
+    let out = run(&s, true, &CallPlan { target, value: v, data, ..plan(0) }, false).expect("dry run");
+    assert!(!out.sent);
+    assert_eq!(s.params("paymaster", "pm_getPaymasterStubData").len(), 1);
+    assert!(s.params("paymaster", "pm_getPaymasterData").is_empty());
+    assert!(s.params("bundler", "eth_sendUserOperation").is_empty());
+}
+
+#[test]
+fn signer_pairs_are_checked_against_the_accounts_stored_signers() {
+    let pair = SignerPair::from_seeds(1, &[3u8; 32], &[5u8; 32]).unwrap();
+    let other = [0x11u8; 32];
+    // signers() answers abi.encode(bytes32[]): offset, length, then the key hashes.
+    let encode = |hs: &[[u8; 32]]| {
+        let mut b = Vec::new();
+        b.extend_from_slice(&word_u256(U256::from(32u64)));
+        b.extend_from_slice(&word_u256(U256::from(hs.len())));
+        for h in hs {
+            b.extend_from_slice(h);
+        }
+        b
+    };
+    let good = encode(&[other, pair.pq_public_key_hash()]);
+    assert_eq!(check_signer_hashes(&good, std::slice::from_ref(&pair)), Ok(()));
+    let swapped = encode(&[pair.pq_public_key_hash(), other]);
+    let e = check_signer_hashes(&swapped, std::slice::from_ref(&pair)).unwrap_err();
+    assert!(e.contains("signer 1"), "{e}");
+    let short = encode(&[other]);
+    let e = check_signer_hashes(&short, std::slice::from_ref(&pair)).unwrap_err();
+    assert!(e.contains("1 signers"), "{e}");
+    assert!(check_signer_hashes(&[0u8; 7], std::slice::from_ref(&pair)).is_err());
+}
+
+#[test]
+fn the_effective_uid_is_read_on_this_platform() {
+    // Linux reads /proc/self/status; other unix asks the OS. Either way a number comes back.
+    assert!(current_effective_uid().is_ok());
+}
+

@@ -69,6 +69,12 @@ libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["m
 rand = { workspace = true }
 citrate-pq-tls = { path = "../pq-tls" }
 
+# citrate-fl-pq-send `transfer` is run by a key holder on a workstation, where there is no
+# /proc/self/status to read the effective uid from. Already in the lock (through tokio's stack),
+# so no new package; Linux keeps reading /proc and does not build this.
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "process"] }
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

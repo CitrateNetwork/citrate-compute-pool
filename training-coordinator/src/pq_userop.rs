@@ -747,6 +747,108 @@ pub fn effective_uid_from_status(status: &str) -> Option<u32> {
     line.split_whitespace().nth(2)?.parse().ok()
 }
 
+/// The effective uid of this process: `/proc/self/status` on Linux (the deploy hosts), the OS
+/// call elsewhere on unix (an owner's workstation). Refused where neither exists.
+pub fn current_effective_uid() -> Result<u32, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status")
+            .map_err(|e| format!("/proc/self/status: {e}"))?;
+        effective_uid_from_status(&status)
+            .ok_or_else(|| "no Uid line in /proc/self/status".to_string())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Ok(rustix::process::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        Err("citrate-fl-pq-send runs on unix only (it must know its effective uid)".into())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// A plain SALT transfer from a holder PQAccount (`transfer`). The sponsor admits it only under a
+// native-transfer rule that names the account in `senders` with a `maxValueWei`, and only to
+// another block-0-factory PQAccount (citrate-bundler sponsor/src/calldata-policy.ts).
+// ------------------------------------------------------------------------------------------------
+
+pub const SIGNERS_SIG: &str = "signers()";
+
+/// `--value-wei`: whole wei in decimal digits only (no sign, no hex, no exponent, no spaces), so
+/// an amount is never read in another unit or base than the one typed.
+pub fn parse_value_wei(s: &str) -> Result<U256, String> {
+    if s.is_empty() || s.len() > 78 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("--value-wei is not a whole number of wei in decimal digits".into());
+    }
+    U256::from_dec_str(s).map_err(|_| "--value-wei does not fit 256 bits".to_string())
+}
+
+/// `execute(to, value, "")`: the (target, value, data) of a plain transfer. Refuses a zero
+/// value, the zero address and a send to the account itself before anything else runs.
+pub fn transfer_call(
+    account: H160,
+    to: H160,
+    value: U256,
+) -> Result<(H160, U256, Vec<u8>), String> {
+    if value.is_zero() {
+        return Err("a transfer must move a value above zero".into());
+    }
+    if to == H160::zero() {
+        return Err("refusing to transfer to the zero address".into());
+    }
+    if to == account {
+        return Err("refusing to transfer from the account to itself".into());
+    }
+    Ok((to, value, Vec::new()))
+}
+
+/// The account's `signers()` answer (`abi.encode(bytes32[])`) against the loaded pairs: each
+/// pair's ML-DSA-65 public key must hash to the entry at its `--signers` index. A pair loaded
+/// under the wrong index would only fail later, inside the bundler, as an opaque signature
+/// error; this names the index before anything is signed.
+pub fn check_signer_hashes(signers_return: &[u8], pairs: &[SignerPair]) -> Result<(), String> {
+    let bad = || "the account's signers() answer is not an ABI bytes32[]".to_string();
+    if read_usize(signers_return, 0) != Some(32) {
+        return Err(bad());
+    }
+    let n = read_usize(signers_return, 32).ok_or_else(bad)?;
+    if n > MAX_SIGNERS || signers_return.len() != 64 + 32 * n {
+        return Err(bad());
+    }
+    for p in pairs {
+        let i = usize::from(p.index());
+        if i >= n {
+            return Err(format!(
+                "signer {i} does not exist: the account has {n} signers"
+            ));
+        }
+        if signers_return[64 + 32 * i..96 + 32 * i] != p.pq_public_key_hash() {
+            return Err(format!(
+                "signer {i}: the loaded ML-DSA-65 key is not the account's signer at that index \
+                 (key hash 0x{})",
+                hex::encode(p.pq_public_key_hash())
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read the account's `signers()` from the node and check the loaded pairs against it.
+pub async fn check_signers_on_chain(
+    node: &dyn Rpc,
+    account: H160,
+    pairs: &[SignerPair],
+) -> Result<(), String> {
+    let raw = node
+        .call(
+            "eth_call",
+            json!([{"to": format_address(account), "data": format!("0x{}", hex::encode(selector(SIGNERS_SIG)))}, "latest"]),
+        )
+        .await?;
+    check_signer_hashes(&parse_hex_bytes(&raw, "signers()")?, pairs)
+}
+
 #[derive(Debug, Clone)]
 pub struct SendOutcome {
     pub sent: bool,
