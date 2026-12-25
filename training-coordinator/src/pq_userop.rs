@@ -67,6 +67,8 @@ pub const SECP256K1_HALF_N: [u8; 32] = [
 
 /// Gas the `execute` wrapper adds around the inner call.
 const EXECUTE_OVERHEAD_GAS: u64 = 50_000;
+/// Calldata gas a real signature byte costs over a zero placeholder byte (16 - 4, EIP-2028).
+const PLACEHOLDER_ZERO_BYTE_GAS: u64 = 12;
 /// Floor for the account's verification gas per signer pair (0x0123 + calldata + ecrecover).
 const VERIFICATION_GAS_PER_SIGNER: u64 = 150_000;
 
@@ -1034,7 +1036,13 @@ pub async fn send_call(
     let est_p = parse_qty(&est["preVerificationGas"], "preVerificationGas")?;
     let est_c = parse_qty(&est["callGasLimit"], "callGasLimit")?;
     op.verification_gas = (est_v * U256::from(13u64) / U256::from(10u64)).max(op.verification_gas);
-    op.pre_verification_gas = est_p * U256::from(11u64) / U256::from(10u64);
+    // The estimate saw zero-filled placeholders for the account signature and the sponsor's
+    // signature (4 gas a calldata byte); the op that is sent carries real ones (16 gas a byte),
+    // and the bundler refuses a preVerificationGas that does not pay for the difference.
+    let zeros = |b: &[u8]| b.iter().filter(|x| **x == 0).count() as u64;
+    let placeholder_zeros = zeros(&op.signature) + op.paymaster.as_ref().map_or(0, |f| zeros(&f.3));
+    op.pre_verification_gas = est_p * U256::from(11u64) / U256::from(10u64)
+        + U256::from(PLACEHOLDER_ZERO_BYTE_GAS * placeholder_zeros);
     op.call_gas = op.call_gas.max(est_c);
     if paymaster.is_none() {
         let total = op.verification_gas + op.call_gas + op.pre_verification_gas;

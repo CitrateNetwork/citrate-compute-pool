@@ -597,3 +597,23 @@ fn the_bundler_client_carries_the_creation_proof_header() {
         &[("x-citrate-pq-account-creation".to_string(), "0xab01".to_string())]
     );
 }
+
+#[test]
+fn pre_verification_gas_covers_the_real_signatures_the_estimate_did_not_see() {
+    // The estimate is made over zero-filled signature placeholders (4 gas a byte); the op that is
+    // sent carries real signatures (16 gas a byte). The bundler refuses a preVerificationGas that
+    // does not pay for the difference, so it is added: 12 gas for every placeholder zero byte.
+    let s = scripted(true, true);
+    let (target, v, data) = transfer_call(addr(ACCOUNT), addr(MEMBER), U256::one()).unwrap();
+    run(&s, true, &CallPlan { target, value: v, data, ..plan(0) }, true).expect("sent");
+    let est = &s.params("bundler", "eth_estimateUserOperationGas")[0][0];
+    let placeholder_zeros = |k: &str| {
+        parse_hex_bytes(&est[k], k).unwrap().iter().filter(|b| **b == 0).count() as u64
+    };
+    let zeros = placeholder_zeros("signature") + placeholder_zeros("paymasterData");
+    assert!(zeros >= MLDSA65_SIG_LEN as u64);
+    let sent = &s.params("bundler", "eth_sendUserOperation")[0][0];
+    let got = parse_qty(&sent["preVerificationGas"], "preVerificationGas").unwrap();
+    // The scripted estimate answers 0x20000.
+    assert_eq!(got, U256::from(0x20000u64 * 11 / 10 + 12 * zeros));
+}
