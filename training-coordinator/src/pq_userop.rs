@@ -67,6 +67,8 @@ pub const SECP256K1_HALF_N: [u8; 32] = [
 
 /// Gas the `execute` wrapper adds around the inner call.
 const EXECUTE_OVERHEAD_GAS: u64 = 50_000;
+/// Calldata gas a real signature byte costs over a zero placeholder byte (16 - 4, EIP-2028).
+const PLACEHOLDER_ZERO_BYTE_GAS: u64 = 12;
 /// Floor for the account's verification gas per signer pair (0x0123 + calldata + ecrecover).
 const VERIFICATION_GAS_PER_SIGNER: u64 = 150_000;
 
@@ -539,8 +541,14 @@ pub trait Rpc: Send + Sync {
 pub struct HttpRpc {
     url: String,
     bearer: Option<Zeroizing<String>>,
+    headers: Vec<(String, String)>,
     client: reqwest::Client,
 }
+
+/// The bundler gate's header for a deployed account's `createAccount` data: its proof that a
+/// keyless sponsored op comes from a block-0-factory PQAccount (citrate-bundler
+/// `gate/src/anon-sponsored.ts`). The gate ignores it for a caller with an API key.
+pub const CREATION_PROOF_HEADER: &str = "x-citrate-pq-account-creation";
 
 impl HttpRpc {
     pub fn new(
@@ -555,8 +563,24 @@ impl HttpRpc {
         Ok(Self {
             url: url.to_string(),
             bearer,
+            headers: Vec::new(),
             client,
         })
+    }
+
+    /// Send the account's `createAccount` factoryData with every call (see
+    /// [`CREATION_PROOF_HEADER`]). It is public data from the ceremony book.
+    pub fn with_creation_proof(mut self, factory_data: &[u8]) -> Self {
+        self.headers.push((
+            CREATION_PROOF_HEADER.to_string(),
+            format!("0x{}", hex::encode(factory_data)),
+        ));
+        self
+    }
+
+    /// The extra headers every call carries.
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.headers
     }
 }
 
@@ -569,6 +593,9 @@ impl Rpc for HttpRpc {
             .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
         if let Some(b) = &self.bearer {
             req = req.bearer_auth(b.as_str());
+        }
+        for (k, v) in &self.headers {
+            req = req.header(k.as_str(), v.as_str());
         }
         let r = req
             .send()
@@ -747,6 +774,108 @@ pub fn effective_uid_from_status(status: &str) -> Option<u32> {
     line.split_whitespace().nth(2)?.parse().ok()
 }
 
+/// The effective uid of this process: `/proc/self/status` on Linux (the deploy hosts), the OS
+/// call elsewhere on unix (an owner's workstation). Refused where neither exists.
+pub fn current_effective_uid() -> Result<u32, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status")
+            .map_err(|e| format!("/proc/self/status: {e}"))?;
+        effective_uid_from_status(&status)
+            .ok_or_else(|| "no Uid line in /proc/self/status".to_string())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Ok(rustix::process::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        Err("citrate-fl-pq-send runs on unix only (it must know its effective uid)".into())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// A plain SALT transfer from a holder PQAccount (`transfer`). The sponsor admits it only under a
+// native-transfer rule that names the account in `senders` with a `maxValueWei`, and only to
+// another block-0-factory PQAccount (citrate-bundler sponsor/src/calldata-policy.ts).
+// ------------------------------------------------------------------------------------------------
+
+pub const SIGNERS_SIG: &str = "signers()";
+
+/// `--value-wei`: whole wei in decimal digits only (no sign, no hex, no exponent, no spaces), so
+/// an amount is never read in another unit or base than the one typed.
+pub fn parse_value_wei(s: &str) -> Result<U256, String> {
+    if s.is_empty() || s.len() > 78 || !s.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("--value-wei is not a whole number of wei in decimal digits".into());
+    }
+    U256::from_dec_str(s).map_err(|_| "--value-wei does not fit 256 bits".to_string())
+}
+
+/// `execute(to, value, "")`: the (target, value, data) of a plain transfer. Refuses a zero
+/// value, the zero address and a send to the account itself before anything else runs.
+pub fn transfer_call(
+    account: H160,
+    to: H160,
+    value: U256,
+) -> Result<(H160, U256, Vec<u8>), String> {
+    if value.is_zero() {
+        return Err("a transfer must move a value above zero".into());
+    }
+    if to == H160::zero() {
+        return Err("refusing to transfer to the zero address".into());
+    }
+    if to == account {
+        return Err("refusing to transfer from the account to itself".into());
+    }
+    Ok((to, value, Vec::new()))
+}
+
+/// The account's `signers()` answer (`abi.encode(bytes32[])`) against the loaded pairs: each
+/// pair's ML-DSA-65 public key must hash to the entry at its `--signers` index. A pair loaded
+/// under the wrong index would only fail later, inside the bundler, as an opaque signature
+/// error; this names the index before anything is signed.
+pub fn check_signer_hashes(signers_return: &[u8], pairs: &[SignerPair]) -> Result<(), String> {
+    let bad = || "the account's signers() answer is not an ABI bytes32[]".to_string();
+    if read_usize(signers_return, 0) != Some(32) {
+        return Err(bad());
+    }
+    let n = read_usize(signers_return, 32).ok_or_else(bad)?;
+    if n > MAX_SIGNERS || signers_return.len() != 64 + 32 * n {
+        return Err(bad());
+    }
+    for p in pairs {
+        let i = usize::from(p.index());
+        if i >= n {
+            return Err(format!(
+                "signer {i} does not exist: the account has {n} signers"
+            ));
+        }
+        if signers_return[64 + 32 * i..96 + 32 * i] != p.pq_public_key_hash() {
+            return Err(format!(
+                "signer {i}: the loaded ML-DSA-65 key is not the account's signer at that index \
+                 (key hash 0x{})",
+                hex::encode(p.pq_public_key_hash())
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read the account's `signers()` from the node and check the loaded pairs against it.
+pub async fn check_signers_on_chain(
+    node: &dyn Rpc,
+    account: H160,
+    pairs: &[SignerPair],
+) -> Result<(), String> {
+    let raw = node
+        .call(
+            "eth_call",
+            json!([{"to": format_address(account), "data": format!("0x{}", hex::encode(selector(SIGNERS_SIG)))}, "latest"]),
+        )
+        .await?;
+    check_signer_hashes(&parse_hex_bytes(&raw, "signers()")?, pairs)
+}
+
 #[derive(Debug, Clone)]
 pub struct SendOutcome {
     pub sent: bool,
@@ -907,7 +1036,13 @@ pub async fn send_call(
     let est_p = parse_qty(&est["preVerificationGas"], "preVerificationGas")?;
     let est_c = parse_qty(&est["callGasLimit"], "callGasLimit")?;
     op.verification_gas = (est_v * U256::from(13u64) / U256::from(10u64)).max(op.verification_gas);
-    op.pre_verification_gas = est_p * U256::from(11u64) / U256::from(10u64);
+    // The estimate saw zero-filled placeholders for the account signature and the sponsor's
+    // signature (4 gas a calldata byte); the op that is sent carries real ones (16 gas a byte),
+    // and the bundler refuses a preVerificationGas that does not pay for the difference.
+    let zeros = |b: &[u8]| b.iter().filter(|x| **x == 0).count() as u64;
+    let placeholder_zeros = zeros(&op.signature) + op.paymaster.as_ref().map_or(0, |f| zeros(&f.3));
+    op.pre_verification_gas = est_p * U256::from(11u64) / U256::from(10u64)
+        + U256::from(PLACEHOLDER_ZERO_BYTE_GAS * placeholder_zeros);
     op.call_gas = op.call_gas.max(est_c);
     if paymaster.is_none() {
         let total = op.verification_gas + op.call_gas + op.pre_verification_gas;

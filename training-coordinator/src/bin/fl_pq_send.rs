@@ -17,7 +17,15 @@
 //!   post-payout --market 0x... --offer N --root 0x<32> --units N --depth N --bond-wei N
 //!   claim-bond  --market 0x... --offer N
 //!   withdraw    --market 0x...
+//!   transfer    --to 0x<member PQAccount> --value-wei N
 //! ```
+//!
+//! `transfer` is a plain SALT send, `execute(to, value, "")`, from a holder PQAccount (a reserve,
+//! 3 of 5: `--signers a,b,c`). It is run by the key holders on their own machine, not on a
+//! coordinator host. Sponsored, it passes only when the sponsor's allow rules name the account in
+//! the `senders` of a native-transfer rule with a `maxValueWei` at or above the amount, and the
+//! recipient is a block-0-factory PQAccount. Before anything else it checks each loaded key
+//! against the account's on-chain `signers()` at its index and prints the recipient's balance.
 //!
 //! Secrets (references in fl-pq-committer.env / fl-pq-coordinator.env, one file per account, by
 //! 1Password item ID from vault citrate-soak-fl; `op run` resolves them):
@@ -35,9 +43,10 @@ use ethereum_types::{H160, U256};
 use zeroize::Zeroizing;
 
 use citrate_training_coordinator::pq_userop::{
-    check_dedicated_user, commit_intent_call, effective_uid_from_status, format_address,
-    parse_address, parse_signer_list, payout_calldata, register_cluster_call, send_call, CallPlan,
-    HttpRpc, PayoutCall, Rpc, SendOptions, SignerPair, DEFAULT_MAX_SELF_PAID_GAS,
+    check_dedicated_user, check_signers_on_chain, commit_intent_call, current_effective_uid,
+    format_address, parse_address, parse_signer_list, parse_value_wei, payout_calldata,
+    register_cluster_call, send_call, transfer_call, CallPlan, HttpRpc, PayoutCall, Rpc,
+    SendOptions, SignerPair, DEFAULT_MAX_SELF_PAID_GAS,
 };
 
 fn args() -> anyhow::Result<(String, BTreeMap<String, String>, bool, bool)> {
@@ -82,9 +91,7 @@ fn uint(m: &BTreeMap<String, String>, k: &str) -> anyhow::Result<U256> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     // Never as root (the env seeds are readable in /proc/<pid>/environ by root and the same uid).
-    let status = std::fs::read_to_string("/proc/self/status").context("/proc/self/status")?;
-    let euid = effective_uid_from_status(&status)
-        .ok_or_else(|| anyhow!("no Uid line in /proc/self/status"))?;
+    let euid = current_effective_uid().map_err(|e| anyhow!(e))?;
     check_dedicated_user(euid).map_err(|e| anyhow!(e))?;
     // Take every secret before anything else runs.
     let (cmd, m, send, plaintext) = args()?;
@@ -150,6 +157,12 @@ async fn main() -> anyhow::Result<()> {
             U256::zero(),
             payout_calldata(&PayoutCall::Withdraw),
         ),
+        "transfer" => transfer_call(
+            account,
+            addr(&m, "to")?,
+            parse_value_wei(need(&m, "value-wei")?).map_err(|e| anyhow!(e))?,
+        )
+        .map_err(|e| anyhow!(e))?,
         other => bail!("unknown subcommand {other:?}"),
     };
     let creation_factory_data = match m.get("creation-file") {
@@ -182,11 +195,42 @@ async fn main() -> anyhow::Result<()> {
         },
     };
     let node = HttpRpc::new(need(&m, "rpc")?, None, plaintext).map_err(|e| anyhow!(e))?;
-    let bundler = HttpRpc::new(need(&m, "bundler")?, api_key, plaintext).map_err(|e| anyhow!(e))?;
+    let mut bundler =
+        HttpRpc::new(need(&m, "bundler")?, api_key, plaintext).map_err(|e| anyhow!(e))?;
+    if let Some(fd) = &plan.creation_factory_data {
+        // Without an API key the gate admits a sponsored op from a deployed account only with
+        // this proof; with a key it is ignored.
+        bundler = bundler.with_creation_proof(fd);
+    }
     let pm = match m.get("paymaster") {
         Some(u) => Some(HttpRpc::new(u, None, plaintext).map_err(|e| anyhow!(e))?),
         None => None,
     };
+    if cmd == "transfer" {
+        // Value leaves a holder account: name a key loaded under the wrong index now, not as a
+        // signature error from the bundler, and show where the SALT is going.
+        check_signers_on_chain(&node, account, &signers)
+            .await
+            .map_err(|e| anyhow!("refused: {e}"))?;
+        for (label, who) in [("account", account), ("recipient", target)] {
+            let bal = node
+                .call(
+                    "eth_getBalance",
+                    serde_json::json!([format_address(who), "latest"]),
+                )
+                .await
+                .map_err(|e| anyhow!("eth_getBalance: {e}"))?;
+            println!(
+                "{label:<13} {} balance {} wei",
+                format_address(who),
+                U256::from_str_radix(
+                    bal.as_str().unwrap_or_default().trim_start_matches("0x"),
+                    16
+                )
+                .map_err(|_| anyhow!("eth_getBalance answered {bal}"))?
+            );
+        }
+    }
     println!(
         "call          {cmd} -> {} value {} wei from {}",
         format_address(target),
