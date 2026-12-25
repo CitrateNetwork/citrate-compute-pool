@@ -584,3 +584,16 @@ fn the_effective_uid_is_read_on_this_platform() {
     assert!(current_effective_uid().is_ok());
 }
 
+
+#[test]
+fn the_bundler_client_carries_the_creation_proof_header() {
+    // The gate admits a keyless sponsored op from a deployed account only with the account's
+    // createAccount data in this header (citrate-bundler gate/src/anon-sponsored.ts).
+    let plain = HttpRpc::new("https://bundler.example/rpc", None, false).unwrap();
+    assert!(plain.extra_headers().is_empty());
+    let with = plain.with_creation_proof(&[0xab, 0x01]);
+    assert_eq!(
+        with.extra_headers(),
+        &[("x-citrate-pq-account-creation".to_string(), "0xab01".to_string())]
+    );
+}

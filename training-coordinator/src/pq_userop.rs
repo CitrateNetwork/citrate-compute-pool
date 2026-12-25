@@ -539,8 +539,14 @@ pub trait Rpc: Send + Sync {
 pub struct HttpRpc {
     url: String,
     bearer: Option<Zeroizing<String>>,
+    headers: Vec<(String, String)>,
     client: reqwest::Client,
 }
+
+/// The bundler gate's header for a deployed account's `createAccount` data: its proof that a
+/// keyless sponsored op comes from a block-0-factory PQAccount (citrate-bundler
+/// `gate/src/anon-sponsored.ts`). The gate ignores it for a caller with an API key.
+pub const CREATION_PROOF_HEADER: &str = "x-citrate-pq-account-creation";
 
 impl HttpRpc {
     pub fn new(
@@ -555,8 +561,24 @@ impl HttpRpc {
         Ok(Self {
             url: url.to_string(),
             bearer,
+            headers: Vec::new(),
             client,
         })
+    }
+
+    /// Send the account's `createAccount` factoryData with every call (see
+    /// [`CREATION_PROOF_HEADER`]). It is public data from the ceremony book.
+    pub fn with_creation_proof(mut self, factory_data: &[u8]) -> Self {
+        self.headers.push((
+            CREATION_PROOF_HEADER.to_string(),
+            format!("0x{}", hex::encode(factory_data)),
+        ));
+        self
+    }
+
+    /// The extra headers every call carries.
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.headers
     }
 }
 
@@ -569,6 +591,9 @@ impl Rpc for HttpRpc {
             .json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
         if let Some(b) = &self.bearer {
             req = req.bearer_auth(b.as_str());
+        }
+        for (k, v) in &self.headers {
+            req = req.header(k.as_str(), v.as_str());
         }
         let r = req
             .send()

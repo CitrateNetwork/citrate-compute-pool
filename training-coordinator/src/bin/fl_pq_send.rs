@@ -195,7 +195,13 @@ async fn main() -> anyhow::Result<()> {
         },
     };
     let node = HttpRpc::new(need(&m, "rpc")?, None, plaintext).map_err(|e| anyhow!(e))?;
-    let bundler = HttpRpc::new(need(&m, "bundler")?, api_key, plaintext).map_err(|e| anyhow!(e))?;
+    let mut bundler =
+        HttpRpc::new(need(&m, "bundler")?, api_key, plaintext).map_err(|e| anyhow!(e))?;
+    if let Some(fd) = &plan.creation_factory_data {
+        // Without an API key the gate admits a sponsored op from a deployed account only with
+        // this proof; with a key it is ignored.
+        bundler = bundler.with_creation_proof(fd);
+    }
     let pm = match m.get("paymaster") {
         Some(u) => Some(HttpRpc::new(u, None, plaintext).map_err(|e| anyhow!(e))?),
         None => None,
